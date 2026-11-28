@@ -3984,6 +3984,7 @@ dependencies = [
 name = "fedimint-ln-common"
 version = "0.14.0-alpha"
 dependencies = [
+ "anyhow",
  "async-trait",
  "bitcoin",
  "fedimint-connectors",

@@ -14,6 +14,7 @@ use tokio::sync::watch;
 #[derive(Clone, Debug)]
 pub struct GatewayApi {
     password: Option<String>,
+    connectors: ConnectorRegistry,
     connection_pool: ConnectionPool<dyn IGatewayConnection>,
 }
 
@@ -21,6 +22,7 @@ impl GatewayApi {
     pub fn new(password: Option<String>, connectors: ConnectorRegistry) -> Self {
         Self {
             password,
+            connectors: connectors.clone(),
             connection_pool: ConnectionPool::new(connectors),
         }
     }
@@ -46,6 +48,36 @@ impl GatewayApi {
         payload: Option<P>,
     ) -> ServerResult<T> {
         let conn = self.get_or_create_connection(base_url).await?;
+        let payload = payload.map(|p| serde_json::to_value(p).expect("Could not serialize"));
+        let res = conn
+            .request(self.password.clone(), method, route, payload)
+            .await?;
+        let response = serde_json::from_value::<T>(res)
+            .map_err(|e| ServerError::InvalidResponse(format!("Received invalid response: {e}")))?;
+        Ok(response)
+    }
+
+    /// Like [`Self::request`], but on a connection of its own that is closed
+    /// once the request completes.
+    ///
+    /// A gateway answers the requests of one iroh connection strictly one
+    /// after another, so a request the gateway takes long to answer, like a
+    /// payment it is still routing, blocks every later request on the same
+    /// connection until it is done. Long-running requests therefore must not
+    /// go over the pooled connection the quick ones share.
+    pub async fn request_dedicated<P: Serialize, T: DeserializeOwned>(
+        &self,
+        base_url: &SafeUrl,
+        method: Method,
+        route: &str,
+        payload: Option<P>,
+    ) -> ServerResult<T> {
+        let conn = self
+            .connectors
+            .connect_gateway(base_url)
+            .await
+            // `Connection` neither prints nor exposes a source, so flatten the chain.
+            .map_err(|err| ServerError::Connection(err.fmt_compact().to_string().into()))?;
         let payload = payload.map(|p| serde_json::to_value(p).expect("Could not serialize"));
         let res = conn
             .request(self.password.clone(), method, route, payload)

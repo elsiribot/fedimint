@@ -105,8 +105,13 @@ impl GatewayConnection for RealGatewayConnection {
         invoice: LightningInvoice,
         auth: Signature,
     ) -> Result<Result<[u8; 32], Signature>, ServerError> {
+        // The gateway only answers once the payment has succeeded or failed,
+        // which can take as long as the payment is in flight. On the pooled
+        // connection that would stall every other request to this gateway,
+        // including the routing info of the next payment and its own
+        // `send_payment`.
         self.api
-            .request(
+            .request_dedicated(
                 &gateway_api,
                 Method::POST,
                 SEND_PAYMENT_ENDPOINT,
