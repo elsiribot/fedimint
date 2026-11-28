@@ -168,7 +168,12 @@ impl BitcoindRpcClient {
 		let mempool_txids = self.get_raw_mempool().await?;
 
 		let mut mempool_entries_cache = self.mempool_entries_cache.lock().await;
-		mempool_entries_cache.retain(|txid, _| mempool_txids.contains(txid));
+		// A set, not the `Vec`: `Vec::contains` inside `retain` compares every
+		// cached entry with every mempool txid. With ~12k of each that is
+		// ~150M comparisons on every poll, a quarter of gatewayd's CPU time.
+		let mempool_txid_set: std::collections::HashSet<&Txid> = mempool_txids.iter().collect();
+		mempool_entries_cache.retain(|txid, _| mempool_txid_set.contains(txid));
+		drop(mempool_txid_set);
 
 		if let Some(difference) = mempool_txids.len().checked_sub(mempool_entries_cache.capacity())
 		{
