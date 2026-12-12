@@ -34,6 +34,7 @@ members = [
     "fedimint-recurringd-tests",
     "fedimint-recurringdv2",
     "fedimint-rocksdb",
+    "fedimint-shrincs-inspector",
     "fedimint-server",
     "fedimint-server-bitcoin-rpc",
     "fedimint-server-core",

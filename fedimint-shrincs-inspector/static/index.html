@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SHRINCS wallet</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <a class="mark" href="#wallet">SHRINCS wallet</a>
+  <nav id="nav">
+    <a href="#wallet" data-nav="wallet">Wallet</a>
+    <a href="#txs" data-nav="inspector">Inspector</a>
+  </nav>
+</header>
+
+<nav id="subnav" class="subnav" hidden>
+  <a href="#txs" data-sub="txs">Transactions</a>
+  <a href="#epochs" data-sub="epochs">Signing keys</a>
+  <a href="#config" data-sub="config">Configuration</a>
+  <a href="#sessions" data-sub="sessions">Consensus</a>
+  <a href="#log" data-sub="log">API traffic</a>
+</nav>
+
+<main id="main">
+  <div id="banner"></div>
+
+  <section id="view-join" class="narrow" hidden>
+    <h1>Join a federation</h1>
+    <p class="lede">Paste an invite code. The wallet keeps its data in this server's data directory.</p>
+    <form id="join-form" class="stack">
+      <input id="join-invite" placeholder="fed1…" autocomplete="off" aria-label="Invite code">
+      <button class="primary">Join federation</button>
+    </form>
+    <div id="join-result"></div>
+  </section>
+
+  <section id="view-wallet" class="narrow" hidden>
+    <div id="wallet-head"></div>
+    <div class="actions">
+      <a class="button primary" href="#deposit">Deposit</a>
+      <a class="button" href="#withdraw">Withdraw</a>
+    </div>
+    <h2>Recent activity</h2>
+    <div id="activity"></div>
+  </section>
+
+  <section id="view-deposit" class="narrow" hidden>
+    <p class="back"><a href="#wallet">Wallet</a></p>
+    <div id="deposit"></div>
+  </section>
+
+  <section id="view-withdraw" class="narrow" hidden>
+    <p class="back"><a href="#wallet">Wallet</a></p>
+    <h1>Withdraw</h1>
+    <p class="lede">Pay bitcoin on chain from your ecash balance.</p>
+    <form id="withdraw-form" class="stack">
+      <label>Bitcoin address
+        <input id="withdraw-address" autocomplete="off" placeholder="bcrt1…">
+      </label>
+      <label>Amount in sats
+        <input id="withdraw-amount" inputmode="numeric" autocomplete="off" placeholder="50000">
+      </label>
+      <button id="withdraw-quote-button">Get quote</button>
+    </form>
+    <div id="withdraw-quote"></div>
+  </section>
+
+  <section id="view-flow" class="narrow" hidden>
+    <p class="back"><a href="#wallet">Wallet</a></p>
+    <div id="flow"></div>
+  </section>
+
+  <section id="view-txs" class="wide" hidden>
+    <h1>Bitcoin transactions</h1>
+    <p class="lede">Every transaction spends the federation's single coin and creates the next one.</p>
+    <div id="txs"></div>
+  </section>
+
+  <section id="view-tx" class="wide" hidden>
+    <p class="back"><a href="#txs">Transactions</a></p>
+    <div id="tx"></div>
+  </section>
+
+  <section id="view-ftx" class="wide" hidden>
+    <p class="back"><a href="#sessions">Consensus</a></p>
+    <div id="ftx"></div>
+  </section>
+
+  <section id="view-epochs" class="wide" hidden>
+    <h1>Signing keys</h1>
+    <p class="lede">Each guardian key can make a fixed number of compact signatures, one per one-time key. Consensus hands out the one-time keys in order; when half are used the federation moves to the next key generation.</p>
+    <div id="epochs"></div>
+  </section>
+
+  <section id="view-config" class="wide" hidden>
+    <h1>Configuration</h1>
+    <div id="config"></div>
+  </section>
+
+  <section id="view-sessions" class="wide" hidden>
+    <h1>Consensus</h1>
+    <p class="lede">What the guardians agreed on, session by session, newest first.</p>
+    <label class="check"><input type="checkbox" id="sessions-all"> Include items of other modules</label>
+    <div id="sessions"></div>
+  </section>
+
+  <section id="view-log" class="wide" hidden>
+    <h1>API traffic</h1>
+    <p class="lede">Requests this wallet's client sends to the guardians, with each guardian's answer.</p>
+    <div class="toolbar">
+      <input id="log-filter" placeholder="Filter by method" autocomplete="off" aria-label="Filter by method">
+      <label class="check"><input type="checkbox" id="log-polling"> Show this page's own polling</label>
+      <label class="check"><input type="checkbox" id="log-repeats"> Show every repeat of the wallet's background calls</label>
+      <label class="check"><input type="checkbox" id="log-pause"> Pause</label>
+    </div>
+    <p id="log-count" class="quiet"></p>
+    <div id="log"></div>
+  </section>
+</main>
+
+<details id="dev" class="drawer" hidden>
+  <summary>Regtest tools</summary>
+  <div class="drawer-body">
+    <p id="dev-info" class="quiet"></p>
+    <form id="dev-mine" class="inline">
+      <input id="dev-blocks" value="8" inputmode="numeric" aria-label="Blocks">
+      <button>Mine blocks</button>
+    </form>
+    <form id="dev-send" class="stack">
+      <input id="dev-address" placeholder="Address" autocomplete="off" aria-label="Address">
+      <div class="inline">
+        <input id="dev-amount" value="0.01" aria-label="BTC">
+        <button>Send BTC from node</button>
+      </div>
+    </form>
+    <p id="dev-result"></p>
+  </div>
+</details>
+
+<script src="/app.js"></script>
+</body>
+</html>
