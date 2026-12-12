@@ -384,7 +384,8 @@ async fn test_server_db_migrations() -> anyhow::Result<()> {
                 | DbKeyPrefix::ShrincsActiveEpoch
                 | DbKeyPrefix::ShrincsWalletEpoch
                 | DbKeyPrefix::ShrincsTx
-                | DbKeyPrefix::ShrincsSignatures => {}
+                | DbKeyPrefix::ShrincsSignatures
+                | DbKeyPrefix::ShrincsSignedTx => {}
             }
         }
 

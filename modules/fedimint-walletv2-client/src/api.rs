@@ -15,9 +15,10 @@ use fedimint_walletv2_common::endpoint_constants::{
     CONSENSUS_BLOCK_COUNT_ENDPOINT, CONSENSUS_FEERATE_ENDPOINT, FEDERATION_WALLET_ENDPOINT,
     OUTPUT_INFO_SLICE_ENDPOINT, PENDING_OUTPUTS_ENDPOINT, PENDING_TRANSACTION_CHAIN_ENDPOINT,
     RECEIVE_FEE_ENDPOINT, SEND_FEE_ENDPOINT, SHRINCS_KEY_SETS_ENDPOINT,
-    SHRINCS_RECEIVE_FEE_ENDPOINT, TRANSACTION_CHAIN_ENDPOINT, TRANSACTION_ID_ENDPOINT,
+    SHRINCS_LEAF_USAGE_ENDPOINT, SHRINCS_RECEIVE_FEE_ENDPOINT, SHRINCS_TRANSACTION_ENDPOINT,
+    TRANSACTION_CHAIN_ENDPOINT, TRANSACTION_ID_ENDPOINT,
 };
-use fedimint_walletv2_common::shrincs::ShrincsKeySets;
+use fedimint_walletv2_common::shrincs::{ShrincsKeySets, ShrincsLeafUsage, ShrincsTxInfo};
 use fedimint_walletv2_common::{
     FederationWallet, MempoolVisibility, OutputInfo, PendingOutput, PendingOutputs, TxInfo,
 };
@@ -54,6 +55,15 @@ pub trait WalletFederationApi {
     /// The federation's SHRINCS key epochs. Empty unless the wallet is
     /// secured by SHRINCS.
     async fn shrincs_key_sets(&self) -> FederationResult<ShrincsKeySets>;
+
+    /// A federation transaction of a wallet secured by SHRINCS along with
+    /// the one-time keys consensus assigned to its inputs, the messages the
+    /// guardians sign and their signatures.
+    async fn shrincs_tx_info(&self, txid: bitcoin::Txid)
+    -> FederationResult<Option<ShrincsTxInfo>>;
+
+    /// How many one-time keys of every key epoch consensus has assigned.
+    async fn shrincs_leaf_usage(&self) -> FederationResult<ShrincsLeafUsage>;
 
     async fn pending_tx_chain(&self) -> FederationResult<Vec<TxInfo>>;
 
@@ -209,6 +219,25 @@ where
     async fn shrincs_key_sets(&self) -> FederationResult<ShrincsKeySets> {
         self.request_current_consensus(
             SHRINCS_KEY_SETS_ENDPOINT.to_string(),
+            ApiRequestErased::new(()),
+        )
+        .await
+    }
+
+    async fn shrincs_tx_info(
+        &self,
+        txid: bitcoin::Txid,
+    ) -> FederationResult<Option<ShrincsTxInfo>> {
+        self.request_current_consensus(
+            SHRINCS_TRANSACTION_ENDPOINT.to_string(),
+            ApiRequestErased::new(txid),
+        )
+        .await
+    }
+
+    async fn shrincs_leaf_usage(&self) -> FederationResult<ShrincsLeafUsage> {
+        self.request_current_consensus(
+            SHRINCS_LEAF_USAGE_ENDPOINT.to_string(),
             ApiRequestErased::new(()),
         )
         .await

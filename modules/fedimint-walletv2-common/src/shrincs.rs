@@ -229,6 +229,93 @@ pub struct ShrincsKeySets {
     pub key_sets: BTreeMap<u64, KeySet>,
 }
 
+/// A SHRINCS signature, hex encoded in human readable formats.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct ShrincsSignature(pub Vec<u8>);
+
+impl fmt::Debug for ShrincsSignature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ShrincsSignature({} bytes)", self.0.len())
+    }
+}
+
+impl Serialize for ShrincsSignature {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0.to_lower_hex_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for ShrincsSignature {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<u8>::from_hex(&String::deserialize(deserializer)?)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// How far a federation transaction has come.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ShrincsTxStatus {
+    /// The guardians are still contributing their signatures.
+    Unsigned,
+    /// A threshold of guardians has signed and the transaction is being
+    /// broadcast, but the federation does not consider it final yet.
+    Signed,
+    /// The transaction is buried deep enough for the federation to consider
+    /// it final.
+    Final,
+}
+
+/// An input of a federation transaction: the one-time key consensus assigned
+/// to it, what every guardian signs to spend it and the signatures received
+/// so far.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShrincsTxInputInfo {
+    /// The key epoch the spent output's script commits to.
+    pub epoch: u64,
+    /// The leaf of every guardian's tree that signs this input, or `None` if
+    /// the epoch is exhausted and the input is signed statelessly.
+    pub leaf: Option<u64>,
+    /// The value of the spent output.
+    pub value: bitcoin::Amount,
+    /// The tweak committed to by the spent output's leaf script.
+    pub tweak: sha256::Hash,
+    pub script_pubkey: ScriptBuf,
+    pub leaf_script: ScriptBuf,
+    /// The message every guardian signs for this input.
+    pub sighash: TapSighash,
+    /// The guardians' signatures. While the transaction is unsigned these
+    /// are the shares ordered by consensus so far; afterwards they are read
+    /// back from the witness, whose positions follow the keys in the leaf
+    /// script.
+    pub signatures: BTreeMap<PeerId, ShrincsSignature>,
+}
+
+/// A federation transaction along with everything that went into signing it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShrincsTxInfo {
+    pub status: ShrincsTxStatus,
+    /// The bitcoin transaction, carrying its witnesses once it is signed.
+    pub tx: Transaction,
+    /// The size the transaction's fee was paid for.
+    pub vbytes: u64,
+    pub fee: bitcoin::Amount,
+    pub inputs: Vec<ShrincsTxInputInfo>,
+}
+
+/// How many one-time keys of every key epoch consensus has assigned.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShrincsLeafUsage {
+    /// The epoch new change outputs and deposit addresses commit to.
+    pub active_epoch: u64,
+    /// The epoch the federation's current output commits to, once it has
+    /// one.
+    pub wallet_epoch: Option<u64>,
+    /// The number of leaves assigned so far by key epoch. Epochs without an
+    /// entry have not signed anything yet.
+    pub assigned: BTreeMap<u64, u64>,
+}
+
 /// Byte size of a stateful SHRINCS signature of a balanced tree of the given
 /// depth: indicator byte, randomizer, leaf index, WOTS+C signature and the
 /// authentication path.

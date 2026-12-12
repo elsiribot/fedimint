@@ -291,6 +291,39 @@ async fn federation_rotates_keys_and_falls_back_to_stateless_signatures() -> any
             < stateless_claim.vbytes
     );
 
+    info!("The inspection endpoints expose how the claim was signed...");
+
+    let claim = wallet(&client)?
+        .shrincs_tx_info(stateless_claim.txid)
+        .await?
+        .expect("The federation created this transaction");
+
+    assert_eq!(claim.tx.compute_txid(), stateless_claim.txid);
+    assert_eq!(claim.vbytes, stateless_claim.vbytes);
+    assert_eq!(claim.inputs.len(), 2);
+
+    // The federation's output is signed with a one-time key, the deposit to
+    // the exhausted epoch is not.
+    assert!(claim.inputs[0].leaf.is_some());
+    assert_eq!(claim.inputs[1].epoch, 0);
+    assert_eq!(claim.inputs[1].leaf, None);
+
+    for input in &claim.inputs {
+        assert_eq!(input.signatures.len(), 3);
+    }
+
+    assert!(
+        claim.inputs[1]
+            .signatures
+            .values()
+            .all(|signature| signature.0.len() == STATELESS_SIGNATURE_SIZE)
+    );
+
+    let usage = wallet(&client)?.shrincs_leaf_usage().await?;
+
+    assert_eq!(usage.assigned.get(&0), Some(&(2 * ROTATION_THRESHOLD)));
+    assert_eq!(usage.active_epoch, 2);
+
     info!("The federation keeps working with the keys of the third epoch...");
 
     deposit(&client, &bitcoin, &address_epoch_2).await?;

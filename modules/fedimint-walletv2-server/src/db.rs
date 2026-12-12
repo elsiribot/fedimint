@@ -29,6 +29,7 @@ pub enum DbKeyPrefix {
     ShrincsWalletEpoch = 0x3d,
     ShrincsTx = 0x3e,
     ShrincsSignatures = 0x3f,
+    ShrincsSignedTx = 0x40,
 }
 
 impl std::fmt::Display for DbKeyPrefix {
@@ -304,4 +305,23 @@ impl_db_lookup!(
 impl_db_lookup!(
     key = ShrincsSignaturesKey,
     query_prefix = ShrincsSignaturesPrefix
+);
+
+/// A federation transaction with its witnesses, kept after it left the
+/// pending transactions so that its signatures stay inspectable.
+#[derive(Clone, Debug, Encodable, Decodable, Serialize)]
+pub struct ShrincsSignedTxKey(pub Txid);
+
+#[derive(Clone, Debug, Encodable, Decodable)]
+pub struct ShrincsSignedTxPrefix;
+
+impl_db_record!(
+    key = ShrincsSignedTxKey,
+    value = FederationTx,
+    db_prefix = DbKeyPrefix::ShrincsSignedTx,
+);
+
+impl_db_lookup!(
+    key = ShrincsSignedTxKey,
+    query_prefix = ShrincsSignedTxPrefix
 );

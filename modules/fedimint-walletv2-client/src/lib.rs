@@ -60,8 +60,9 @@ use fedimint_logging::LOG_CLIENT_MODULE_WALLETV2;
 use fedimint_walletv2_common::config::WalletClientConfig;
 use fedimint_walletv2_common::endpoint_constants::OUTPUT_INFO_SLICE_SIZE;
 use fedimint_walletv2_common::shrincs::{
-    self, CLAIM_CONTEXT, KeySet, ShrincsKeySets, ShrincsPublicKey, claim_message, claim_tweak,
-    epoch_start_index, index_claim_key, index_epoch, index_grind, next_claim_key_start_index,
+    self, CLAIM_CONTEXT, KeySet, ShrincsKeySets, ShrincsLeafUsage, ShrincsPublicKey, ShrincsTxInfo,
+    claim_message, claim_tweak, epoch_start_index, index_claim_key, index_epoch, index_grind,
+    next_claim_key_start_index,
 };
 use fedimint_walletv2_common::{
     BLOCK_COUNT_VOTE_DELAY, KIND, OutputInfo, PendingOutput, PendingOutputs, StandardScript,
@@ -213,6 +214,24 @@ pub struct AllReceiveProgress {
     pub deposits: Vec<(Address, bitcoin::OutPoint, ReceiveProgress)>,
     /// Best mempool view any guardian had for this query.
     pub mempool_visibility: MempoolVisibility,
+}
+
+/// The key a receive address commits to, which claims the deposits made to
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddressClaimKey {
+    /// A P2WSH wallet tweaks the guardians' keys with the hash of this key.
+    Tweak(secp256k1::PublicKey),
+    /// A wallet secured by SHRINCS commits to the hash of a SHRINCS claim
+    /// key and a counter ground until the address passes the federation's
+    /// receive filter.
+    Shrincs {
+        claim_pk: ShrincsPublicKey,
+        /// The number of the claim key among the keys of this client. Every
+        /// address has its own.
+        claim_key_number: u64,
+        grind: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -519,6 +538,56 @@ impl WalletClientModule {
     /// guardians have published. Empty for a P2WSH wallet.
     pub async fn shrincs_key_sets(&self) -> FederationResult<ShrincsKeySets> {
         self.module_api.shrincs_key_sets().await
+    }
+
+    /// A federation transaction of a wallet secured by SHRINCS along with
+    /// the one-time keys consensus assigned to its inputs, the messages the
+    /// guardians sign and their signatures.
+    pub async fn shrincs_tx_info(
+        &self,
+        txid: bitcoin::Txid,
+    ) -> FederationResult<Option<ShrincsTxInfo>> {
+        self.module_api.shrincs_tx_info(txid).await
+    }
+
+    /// How many one-time keys of every key epoch consensus has assigned.
+    pub async fn shrincs_leaf_usage(&self) -> FederationResult<ShrincsLeafUsage> {
+        self.module_api.shrincs_leaf_usage().await
+    }
+
+    /// The account and address index one of our receive addresses was
+    /// derived from along with the key that claims deposits to it, or `None`
+    /// if the address is not one of ours.
+    pub async fn address_derivation(
+        &self,
+        address: &Address,
+    ) -> Option<(Account, u64, AddressClaimKey)> {
+        let (account, index) = self.address_index(address).await?;
+
+        let claim_key = if self.cfg.descriptor.shrincs().is_some() {
+            AddressClaimKey::Shrincs {
+                claim_pk: self.claim_pk(account, index),
+                claim_key_number: index_claim_key(index)
+                    - index_claim_key(epoch_start_index(index_epoch(index))),
+                grind: index_grind(index),
+            }
+        } else {
+            AddressClaimKey::Tweak(self.derive_tweak(account, index).public_key())
+        };
+
+        Some((account, index, claim_key))
+    }
+
+    /// Every receive address derived so far, newest first.
+    pub async fn receive_addresses(&self, account: Account) -> Vec<Address> {
+        self.db
+            .begin_transaction_nc()
+            .await
+            .find_by_prefix_sorted_descending(&ValidAddressIndexAccountPrefix(account))
+            .await
+            .map(|entry| self.derive_address(account, entry.0.1))
+            .collect()
+            .await
     }
 
     /// The key epoch one of our receive addresses commits to, or `None` if

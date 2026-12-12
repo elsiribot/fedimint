@@ -79,11 +79,12 @@ use fedimint_walletv2_common::endpoint_constants::{
     CONSENSUS_BLOCK_COUNT_ENDPOINT, CONSENSUS_FEERATE_ENDPOINT, FEDERATION_WALLET_ENDPOINT,
     OUTPUT_INFO_SLICE_ENDPOINT, OUTPUT_INFO_SLICE_SIZE, PENDING_OUTPUTS_ENDPOINT,
     PENDING_TRANSACTION_CHAIN_ENDPOINT, RECEIVE_FEE_ENDPOINT, SEND_FEE_ENDPOINT,
-    SHRINCS_KEY_SETS_ENDPOINT, SHRINCS_RECEIVE_FEE_ENDPOINT, TRANSACTION_CHAIN_ENDPOINT,
-    TRANSACTION_ID_ENDPOINT,
+    SHRINCS_KEY_SETS_ENDPOINT, SHRINCS_LEAF_USAGE_ENDPOINT, SHRINCS_RECEIVE_FEE_ENDPOINT,
+    SHRINCS_TRANSACTION_ENDPOINT, TRANSACTION_CHAIN_ENDPOINT, TRANSACTION_ID_ENDPOINT,
 };
 use fedimint_walletv2_common::shrincs::{
-    ShrincsKeySets, ShrincsPublicKey, ShrincsSeed, claim_tweak, is_p2mr,
+    ShrincsKeySets, ShrincsLeafUsage, ShrincsPublicKey, ShrincsSeed, ShrincsTxInfo, claim_tweak,
+    is_p2mr,
 };
 /// Re-exported for existing callers; the constants live in the common crate so
 /// that the client can render peg-in confirmation progress against them.
@@ -107,8 +108,8 @@ use tracing::{debug, info};
 use crate::db::{
     BlockCountVoteKey, BlockCountVotePrefix, FeeRateVoteKey, FeeRateVotePrefix,
     ShrincsActiveEpochPrefix, ShrincsKeyPrefix, ShrincsLeafCounterPrefix, ShrincsSignaturesPrefix,
-    ShrincsTxPrefix, ShrincsWalletEpochPrefix, TxInfoKey, TxInfoPrefix, UnconfirmedTxKey,
-    UnconfirmedTxPrefix, UnsignedTxKey, UnsignedTxPrefix,
+    ShrincsSignedTxPrefix, ShrincsTxPrefix, ShrincsWalletEpochPrefix, TxInfoKey, TxInfoPrefix,
+    UnconfirmedTxKey, UnconfirmedTxPrefix, UnsignedTxKey, UnsignedTxPrefix,
 };
 use crate::metrics::{
     WALLET_BLOCK_COUNT, WALLET_INOUT_FEES_SATS, WALLET_INOUT_SATS, WALLET_PEGIN_FEES_SATS,
@@ -361,6 +362,16 @@ impl ModuleInit for WalletInit {
                         Vec<Vec<u8>>,
                         wallet,
                         "Wallet SHRINCS Signatures"
+                    );
+                }
+                DbKeyPrefix::ShrincsSignedTx => {
+                    push_db_pair_items!(
+                        dbtx,
+                        ShrincsSignedTxPrefix,
+                        ShrincsSignedTxKey,
+                        FederationTx,
+                        wallet,
+                        "Wallet SHRINCS Signed Transactions"
                     );
                 }
             }
@@ -1174,6 +1185,24 @@ impl ServerModule for Wallet {
                 }
             },
             public_api_endpoint! {
+                SHRINCS_TRANSACTION_ENDPOINT,
+                ApiVersion::new(0, 4),
+                async |module: &Wallet, context, params: Txid| -> Option<ShrincsTxInfo> {
+                    let db = context.db();
+                    let mut dbtx = db.begin_transaction_nc().await;
+                    Ok(module.shrincs_tx_info(&mut dbtx, params).await)
+                }
+            },
+            public_api_endpoint! {
+                SHRINCS_LEAF_USAGE_ENDPOINT,
+                ApiVersion::new(0, 4),
+                async |module: &Wallet, context, _params: ()| -> ShrincsLeafUsage {
+                    let db = context.db();
+                    let mut dbtx = db.begin_transaction_nc().await;
+                    Ok(module.shrincs_leaf_usage(&mut dbtx).await)
+                }
+            },
+            public_api_endpoint! {
                 PENDING_OUTPUTS_ENDPOINT,
                 ApiVersion::new(0, 2),
                 async |module: &Wallet, _context, _params: ()| -> PendingOutputs {
@@ -1187,7 +1216,7 @@ impl ServerModule for Wallet {
     }
 
     fn supported_api_versions(&self) -> MultiApiVersion {
-        MultiApiVersion::try_from_iter([ApiVersion::new(0, 3)])
+        MultiApiVersion::try_from_iter([ApiVersion::new(0, 4)])
             .expect("walletv2 declares one API version per major version")
     }
 }

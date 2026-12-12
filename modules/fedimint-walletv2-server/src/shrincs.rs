@@ -22,7 +22,7 @@ use std::sync::Arc;
 use anyhow::{Context, bail, ensure};
 use bdk_shrincs::{FXMSS_HEIGHT, SignatureKind};
 use bitcoin::hashes::{Hash, HashEngine, Hmac, HmacEngine, sha256, sha512};
-use bitcoin::{Amount, ScriptBuf, TxOut, Txid};
+use bitcoin::{Amount, ScriptBuf, TapSighash, TxOut, Txid};
 use fedimint_core::db::{DatabaseTransaction, IDatabaseTransactionOpsCoreTyped};
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::util::FmtCompact as _;
@@ -30,7 +30,8 @@ use fedimint_core::{NumPeersExt, PeerId};
 use fedimint_logging::LOG_MODULE_WALLETV2;
 use fedimint_walletv2_common::shrincs::{
     CLAIM_CONTEXT, CONTEXT, KeySet, MAX_TREE_DEPTH, STATELESS_SIGNATURE_SIZE, ShrincsDescriptor,
-    ShrincsKeySets, ShrincsPublicKey, ShrincsSeed, claim_message, leaf_script, script_pubkey,
+    ShrincsKeySets, ShrincsLeafUsage, ShrincsPublicKey, ShrincsSeed, ShrincsSignature,
+    ShrincsTxInfo, ShrincsTxInputInfo, ShrincsTxStatus, claim_message, leaf_script, script_pubkey,
     sighash, tx_vbytes, witness,
 };
 use fedimint_walletv2_common::{WalletConsensusItem, WalletInputV1};
@@ -40,8 +41,9 @@ use tracing::{debug, info};
 
 use crate::db::{
     ShrincsActiveEpochKey, ShrincsKeyEpochPrefix, ShrincsKeyKey, ShrincsLeafCounterKey,
-    ShrincsSignaturesKey, ShrincsSignaturesTxidPrefix, ShrincsTxKey, ShrincsWalletEpochKey,
-    UnconfirmedTxKey, UnsignedTxKey, UnsignedTxPrefix,
+    ShrincsLeafCounterPrefix, ShrincsSignaturesKey, ShrincsSignaturesTxidPrefix,
+    ShrincsSignedTxKey, ShrincsTxKey, ShrincsWalletEpochKey, UnconfirmedTxKey, UnsignedTxKey,
+    UnsignedTxPrefix,
 };
 use crate::envs::FM_WALLETV2_SHRINCS_TREE_DEPTH_ENV;
 use crate::{FederationTx, Wallet};
@@ -696,6 +698,11 @@ impl Wallet {
             dbtx.insert_new_entry(&UnconfirmedTxKey(txid), &unsigned)
                 .await;
 
+            // The pending entry is dropped once the transaction is final, this
+            // copy keeps the witnesses inspectable.
+            dbtx.insert_new_entry(&ShrincsSignedTxKey(txid), &unsigned)
+                .await;
+
             if let Err(err) = self.btc_rpc.submit_transaction(unsigned.tx).await {
                 debug!(
                     target: LOG_MODULE_WALLETV2,
@@ -706,6 +713,107 @@ impl Wallet {
         }
 
         Ok(())
+    }
+
+    /// A federation transaction with the one-time keys consensus assigned to
+    /// its inputs, the messages the guardians sign and their signatures.
+    pub(crate) async fn shrincs_tx_info(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+        txid: Txid,
+    ) -> Option<ShrincsTxInfo> {
+        self.shrincs()?;
+
+        let inputs = dbtx.get_value(&ShrincsTxKey(txid)).await?;
+
+        let (status, tx) = match dbtx.get_value(&UnsignedTxKey(txid)).await {
+            Some(tx) => (ShrincsTxStatus::Unsigned, tx),
+            None => {
+                let tx = dbtx.get_value(&ShrincsSignedTxKey(txid)).await?;
+
+                match dbtx.get_value(&UnconfirmedTxKey(txid)).await {
+                    Some(..) => (ShrincsTxStatus::Signed, tx),
+                    None => (ShrincsTxStatus::Final, tx),
+                }
+            }
+        };
+
+        let messages = self.shrincs_messages(dbtx, &tx, &inputs).await.ok()?;
+
+        let shares = dbtx
+            .find_by_prefix(&ShrincsSignaturesTxidPrefix(txid))
+            .await
+            .map(|(key, signatures)| (key.1, signatures))
+            .collect::<BTreeMap<PeerId, Vec<Vec<u8>>>>()
+            .await;
+
+        let inputs = inputs
+            .iter()
+            .zip(&tx.spent_tx_outs)
+            .zip(messages)
+            .enumerate()
+            .map(
+                |(index, ((input, spent), (key_set, leaf_script, message)))| {
+                    let signatures = match status {
+                        ShrincsTxStatus::Unsigned => shares
+                            .iter()
+                            .filter_map(|(peer, signatures)| {
+                                Some((*peer, ShrincsSignature(signatures.get(index)?.clone())))
+                            })
+                            .collect(),
+                        // The witness holds one element per key in reverse order,
+                        // left empty for every guardian that did not sign.
+                        ShrincsTxStatus::Signed | ShrincsTxStatus::Final => key_set
+                            .keys()
+                            .rev()
+                            .zip(tx.tx.input[index].witness.iter())
+                            .filter(|(_, signature)| !signature.is_empty())
+                            .map(|(peer, signature)| (*peer, ShrincsSignature(signature.to_vec())))
+                            .collect(),
+                    };
+
+                    ShrincsTxInputInfo {
+                        epoch: input.epoch,
+                        leaf: input.leaf,
+                        value: spent.value,
+                        tweak: spent.tweak,
+                        script_pubkey: script_pubkey(&key_set, &spent.tweak),
+                        leaf_script,
+                        sighash: TapSighash::from_byte_array(message),
+                        signatures,
+                    }
+                },
+            )
+            .collect();
+
+        Some(ShrincsTxInfo {
+            status,
+            tx: tx.tx,
+            vbytes: tx.vbytes,
+            fee: tx.fee,
+            inputs,
+        })
+    }
+
+    /// How many one-time keys of every key epoch are assigned.
+    pub(crate) async fn shrincs_leaf_usage(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+    ) -> ShrincsLeafUsage {
+        if self.shrincs().is_none() {
+            return ShrincsLeafUsage::default();
+        }
+
+        ShrincsLeafUsage {
+            active_epoch: self.shrincs_active_epoch(dbtx).await,
+            wallet_epoch: dbtx.get_value(&ShrincsWalletEpochKey).await,
+            assigned: dbtx
+                .find_by_prefix(&ShrincsLeafCounterPrefix)
+                .await
+                .map(|(key, assigned)| (key.0, assigned))
+                .collect()
+                .await,
+        }
     }
 
     /// The fee for claiming a deposit made to an address of the given epoch.
