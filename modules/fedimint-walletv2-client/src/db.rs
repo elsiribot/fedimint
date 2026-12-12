@@ -1,6 +1,7 @@
 use fedimint_core::core::Account;
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::{impl_db_lookup, impl_db_record};
+use fedimint_walletv2_common::shrincs::KeySet;
 use serde::Serialize;
 use strum_macros::EnumIter;
 
@@ -9,6 +10,7 @@ use strum_macros::EnumIter;
 pub enum DbKeyPrefix {
     NextOutputIndex = 0x31,
     ValidAddressIndex = 0x32,
+    ShrincsKeySet = 0x33,
 }
 
 impl std::fmt::Display for DbKeyPrefix {
@@ -57,3 +59,19 @@ impl_db_lookup!(
     key = ValidAddressIndexKey,
     query_prefix = ValidAddressIndexAccountPrefix
 );
+
+/// The guardians' SHRINCS public keys of a key epoch that is not part of the
+/// client configuration, as published by the federation.
+#[derive(Clone, Debug, Encodable, Decodable, Serialize)]
+pub struct ShrincsKeySetKey(pub u64);
+
+impl_db_record!(
+    key = ShrincsKeySetKey,
+    value = KeySet,
+    db_prefix = DbKeyPrefix::ShrincsKeySet
+);
+
+#[derive(Clone, Debug, Encodable, Decodable, Serialize)]
+pub struct ShrincsKeySetPrefix;
+
+impl_db_lookup!(key = ShrincsKeySetKey, query_prefix = ShrincsKeySetPrefix);

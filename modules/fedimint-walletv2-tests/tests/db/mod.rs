@@ -377,6 +377,14 @@ async fn test_server_db_migrations() -> anyhow::Result<()> {
                         "the federation wallet must round-trip unchanged"
                     );
                 }
+                // The SHRINCS tables postdate the snapshot and no migration
+                // writes to them.
+                DbKeyPrefix::ShrincsKey
+                | DbKeyPrefix::ShrincsLeafCounter
+                | DbKeyPrefix::ShrincsActiveEpoch
+                | DbKeyPrefix::ShrincsWalletEpoch
+                | DbKeyPrefix::ShrincsTx
+                | DbKeyPrefix::ShrincsSignatures => {}
             }
         }
 
@@ -460,6 +468,9 @@ async fn test_client_db_migrations() -> anyhow::Result<()> {
                             indices.len()
                         );
                     }
+                    // The SHRINCS key sets postdate the snapshot and no
+                    // migration writes to them.
+                    db::DbKeyPrefix::ShrincsKeySet => {}
                 }
             }
 

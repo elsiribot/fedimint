@@ -20,6 +20,7 @@ name = "fedimint_walletv2_client"
 path = "src/lib.rs"
 
 [dependencies]
+bdk_shrincs = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 bitcoin = { workspace = true }

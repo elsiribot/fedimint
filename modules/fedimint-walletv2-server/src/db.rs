@@ -2,10 +2,12 @@ use bitcoin::{TxOut, Txid};
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::{PeerId, impl_db_lookup, impl_db_record};
 use fedimint_walletv2_common::TxInfo;
+use fedimint_walletv2_common::shrincs::ShrincsPublicKey;
 use secp256k1::ecdsa::Signature;
 use serde::Serialize;
 use strum_macros::EnumIter;
 
+use crate::shrincs::ShrincsInput;
 use crate::{FederationTx, FederationWallet};
 
 #[repr(u8)]
@@ -21,6 +23,12 @@ pub enum DbKeyPrefix {
     Signatures = 0x37,
     UnconfirmedTx = 0x38,
     FederationWallet = 0x39,
+    ShrincsKey = 0x3a,
+    ShrincsLeafCounter = 0x3b,
+    ShrincsActiveEpoch = 0x3c,
+    ShrincsWalletEpoch = 0x3d,
+    ShrincsTx = 0x3e,
+    ShrincsSignatures = 0x3f,
 }
 
 impl std::fmt::Display for DbKeyPrefix {
@@ -179,3 +187,121 @@ impl_db_record!(
 );
 
 impl_db_lookup!(key = FeeRateVoteKey, query_prefix = FeeRateVotePrefix);
+
+/// A guardian's SHRINCS public key for a key epoch that is not part of the
+/// configuration.
+#[derive(Clone, Debug, Encodable, Decodable, Serialize)]
+pub struct ShrincsKeyKey(pub u64, pub PeerId);
+
+#[derive(Clone, Debug, Encodable, Decodable)]
+pub struct ShrincsKeyEpochPrefix(pub u64);
+
+#[derive(Clone, Debug, Encodable, Decodable)]
+pub struct ShrincsKeyPrefix;
+
+impl_db_record!(
+    key = ShrincsKeyKey,
+    value = ShrincsPublicKey,
+    db_prefix = DbKeyPrefix::ShrincsKey,
+);
+
+impl_db_lookup!(key = ShrincsKeyKey, query_prefix = ShrincsKeyEpochPrefix);
+
+impl_db_lookup!(key = ShrincsKeyKey, query_prefix = ShrincsKeyPrefix);
+
+/// The number of one-time keys of a key epoch that consensus has assigned to
+/// transaction inputs. This is the signing state of every guardian's key.
+#[derive(Clone, Debug, Encodable, Decodable, Serialize)]
+pub struct ShrincsLeafCounterKey(pub u64);
+
+#[derive(Clone, Debug, Encodable, Decodable)]
+pub struct ShrincsLeafCounterPrefix;
+
+impl_db_record!(
+    key = ShrincsLeafCounterKey,
+    value = u64,
+    db_prefix = DbKeyPrefix::ShrincsLeafCounter,
+);
+
+impl_db_lookup!(
+    key = ShrincsLeafCounterKey,
+    query_prefix = ShrincsLeafCounterPrefix
+);
+
+/// The key epoch new change outputs and deposit addresses commit to.
+#[derive(Clone, Debug, Encodable, Decodable, Serialize)]
+pub struct ShrincsActiveEpochKey;
+
+#[derive(Clone, Debug, Encodable, Decodable)]
+pub struct ShrincsActiveEpochPrefix;
+
+impl_db_record!(
+    key = ShrincsActiveEpochKey,
+    value = u64,
+    db_prefix = DbKeyPrefix::ShrincsActiveEpoch,
+);
+
+impl_db_lookup!(
+    key = ShrincsActiveEpochKey,
+    query_prefix = ShrincsActiveEpochPrefix
+);
+
+/// The key epoch the federation's current output commits to.
+#[derive(Clone, Debug, Encodable, Decodable, Serialize)]
+pub struct ShrincsWalletEpochKey;
+
+#[derive(Clone, Debug, Encodable, Decodable)]
+pub struct ShrincsWalletEpochPrefix;
+
+impl_db_record!(
+    key = ShrincsWalletEpochKey,
+    value = u64,
+    db_prefix = DbKeyPrefix::ShrincsWalletEpoch,
+);
+
+impl_db_lookup!(
+    key = ShrincsWalletEpochKey,
+    query_prefix = ShrincsWalletEpochPrefix
+);
+
+/// The one-time keys consensus assigned to the inputs of a transaction. This
+/// is kept after the transaction is signed as the record of which message
+/// every one-time key was used for.
+#[derive(Clone, Debug, Encodable, Decodable, Serialize)]
+pub struct ShrincsTxKey(pub Txid);
+
+#[derive(Clone, Debug, Encodable, Decodable)]
+pub struct ShrincsTxPrefix;
+
+impl_db_record!(
+    key = ShrincsTxKey,
+    value = Vec<ShrincsInput>,
+    db_prefix = DbKeyPrefix::ShrincsTx,
+);
+
+impl_db_lookup!(key = ShrincsTxKey, query_prefix = ShrincsTxPrefix);
+
+#[derive(Clone, Debug, Encodable, Decodable, Serialize)]
+pub struct ShrincsSignaturesKey(pub Txid, pub PeerId);
+
+#[derive(Clone, Debug, Encodable, Decodable)]
+pub struct ShrincsSignaturesTxidPrefix(pub Txid);
+
+#[derive(Clone, Debug, Encodable, Decodable)]
+pub struct ShrincsSignaturesPrefix;
+
+impl_db_record!(
+    key = ShrincsSignaturesKey,
+    value = Vec<Vec<u8>>,
+    db_prefix = DbKeyPrefix::ShrincsSignatures,
+);
+
+impl_db_lookup!(
+    key = ShrincsSignaturesKey,
+    query_prefix = ShrincsSignaturesTxidPrefix
+);
+
+impl_db_lookup!(
+    key = ShrincsSignaturesKey,
+    query_prefix = ShrincsSignaturesPrefix
+);

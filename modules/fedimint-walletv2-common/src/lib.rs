@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use bitcoin::hashes::{Hash, hash160, sha256};
 use bitcoin::key::TapTweak;
-use bitcoin::{Address, PubkeyHash, ScriptBuf, ScriptHash, Txid, WPubkeyHash, WScriptHash};
+use bitcoin::{
+    Address, PubkeyHash, ScriptBuf, ScriptHash, Txid, WPubkeyHash, WScriptHash, WitnessProgram,
+    WitnessVersion,
+};
 use config::WalletClientConfig;
 pub use fedimint_core::config::ExcessiveRelativeFeeError;
 use fedimint_core::core::{Decoder, ModuleInstanceId, ModuleKind};
@@ -27,6 +30,7 @@ use thiserror::Error;
 
 pub mod config;
 pub mod endpoint_constants;
+pub mod shrincs;
 
 #[cfg(test)]
 mod tests;
@@ -286,6 +290,11 @@ pub enum WalletConsensusItem {
     BlockCount(u64),
     Feerate(Option<u64>),
     Signatures(Txid, Vec<Signature>),
+    /// A guardian's SHRINCS signatures for every input of a pending
+    /// transaction.
+    ShrincsSignatures(Txid, Vec<Vec<u8>>),
+    /// A guardian's SHRINCS public key for a future key epoch.
+    ShrincsKey(u64, shrincs::ShrincsPublicKey),
     #[encodable_default]
     Default {
         variant: u64,
@@ -305,6 +314,12 @@ impl std::fmt::Display for WalletConsensusItem {
             WalletConsensusItem::Signatures(..) => {
                 write!(f, "Wallet Signatures")
             }
+            WalletConsensusItem::ShrincsSignatures(..) => {
+                write!(f, "Wallet SHRINCS Signatures")
+            }
+            WalletConsensusItem::ShrincsKey(epoch, ..) => {
+                write!(f, "Wallet SHRINCS Key for epoch {epoch}")
+            }
             WalletConsensusItem::Default { variant, .. } => {
                 write!(f, "Unknown Wallet CI variant={variant}")
             }
@@ -312,7 +327,42 @@ impl std::fmt::Display for WalletConsensusItem {
     }
 }
 
-extensible_associated_module_type!(WalletInput, WalletInputV0, UnknownWalletInputVariantError);
+#[derive(Debug, Clone, Eq, PartialEq, Hash, Deserialize, Serialize, Encodable, Decodable)]
+pub enum WalletInput {
+    V0(WalletInputV0),
+    V1(WalletInputV1),
+    #[encodable_default]
+    Default {
+        variant: u64,
+        bytes: Vec<u8>,
+    },
+}
+
+impl From<WalletInputV0> for WalletInput {
+    fn from(v0: WalletInputV0) -> Self {
+        Self::V0(v0)
+    }
+}
+
+impl std::fmt::Display for WalletInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::V0(v0) => std::fmt::Display::fmt(v0, f),
+            Self::V1(v1) => std::fmt::Display::fmt(v1, f),
+            Self::Default { variant, .. } => {
+                write!(f, "Unknown WalletInput (variant={variant})")
+            }
+        }
+    }
+}
+
+#[derive(
+    Debug, Error, Clone, Eq, PartialEq, Hash, Deserialize, Serialize, Encodable, Decodable,
+)]
+#[error("Unknown WalletInput variant {variant}")]
+pub struct UnknownWalletInputVariantError {
+    pub variant: u64,
+}
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, Deserialize, Serialize, Encodable, Decodable)]
 pub struct WalletInputV0 {
@@ -322,6 +372,44 @@ pub struct WalletInputV0 {
 }
 
 impl std::fmt::Display for WalletInputV0 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Wallet PegIn for output index {}", self.output_index)
+    }
+}
+
+/// The claim of a deposit to a federation wallet secured by SHRINCS. The
+/// deposit address commits to the hash of a SHRINCS claim key instead of an
+/// elliptic curve key, so that a claim key revealed by an earlier claim
+/// cannot be attacked to steal a later deposit to the same address.
+#[derive(Clone, Eq, PartialEq, Hash, Deserialize, Serialize, Encodable, Decodable)]
+pub struct WalletInputV1 {
+    pub output_index: u64,
+    pub fee: bitcoin::Amount,
+    /// The depositor's SHRINCS key the deposit address commits to.
+    pub claim_pk: shrincs::ShrincsPublicKey,
+    /// The counter the address commits to alongside the claim key.
+    pub grind: u32,
+    /// A key used only once, which signs the transaction containing this
+    /// input.
+    pub auth_key: PublicKey,
+    /// The claim key's signature delegating this claim to the `auth_key`.
+    pub signature: Vec<u8>,
+}
+
+impl std::fmt::Debug for WalletInputV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalletInputV1")
+            .field("output_index", &self.output_index)
+            .field("fee", &self.fee)
+            .field("claim_pk", &self.claim_pk)
+            .field("grind", &self.grind)
+            .field("auth_key", &self.auth_key)
+            .field("signature_len", &self.signature.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Display for WalletInputV1 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Wallet PegIn for output index {}", self.output_index)
     }
@@ -371,6 +459,10 @@ pub enum WalletInputError {
     InsufficientTotalFee,
     #[error("Constructing the pegin transaction caused an arithmetic overflow")]
     ArithmeticOverflow,
+    #[error("The wallet input version does not match the federation's wallet")]
+    WrongInputVariant,
+    #[error("The claim key's signature is invalid")]
+    InvalidClaimSignature,
 }
 
 #[derive(Debug, Error, Encodable, Decodable, Hash, Clone, Eq, PartialEq)]
@@ -400,6 +492,9 @@ pub enum StandardScript {
     P2WPKH(hash160::Hash),
     P2WSH(sha256::Hash),
     P2TR(XOnlyPublicKey),
+    /// A BIP 360 pay-to-Merkle-root output, identified by the Merkle root of
+    /// its script tree.
+    P2MR([u8; 32]),
     #[encodable_default]
     Default {
         variant: u64,
@@ -440,6 +535,15 @@ impl StandardScript {
             ));
         }
 
+        if program.version() == WitnessVersion::V2 {
+            return program
+                .program()
+                .as_bytes()
+                .try_into()
+                .ok()
+                .map(StandardScript::P2MR);
+        }
+
         None
     }
 
@@ -450,6 +554,10 @@ impl StandardScript {
             Self::P2WPKH(hash) => Some(ScriptBuf::new_p2wpkh(&WPubkeyHash::from_raw_hash(*hash))),
             Self::P2WSH(hash) => Some(ScriptBuf::new_p2wsh(&WScriptHash::from_raw_hash(*hash))),
             Self::P2TR(pk) => Some(ScriptBuf::new_p2tr_tweaked(pk.dangerous_assume_tweaked())),
+            Self::P2MR(root) => Some(ScriptBuf::new_witness_program(
+                &WitnessProgram::new(WitnessVersion::V2, root)
+                    .expect("A 32 byte witness program is valid"),
+            )),
             Self::Default { .. } => None,
         }
     }

@@ -14,10 +14,12 @@ pub mod db;
 pub mod envs;
 mod metrics;
 mod pending;
+pub mod shrincs;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, anyhow, bail, ensure};
 use bitcoin::absolute::LockTime;
@@ -25,7 +27,7 @@ use bitcoin::hashes::{Hash, sha256};
 use bitcoin::secp256k1::Secp256k1;
 use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::transaction::Version;
-use bitcoin::{Amount, Network, Sequence, Transaction, TxIn, TxOut, Txid};
+use bitcoin::{Amount, Network, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid};
 use common::config::WalletConfigConsensus;
 use common::{
     OutputInfo, WalletCommonInit, WalletConsensusItem, WalletInput, WalletModuleTypes,
@@ -36,7 +38,7 @@ use db::{
     SignaturesKey, SignaturesPrefix, SignaturesTxidPrefix, SpentOutputKey, SpentOutputPrefix,
     TxInfoIndexKey, TxInfoIndexPrefix,
 };
-use envs::FM_WALLETV2_DISABLE_MEMPOOL_SCAN_ENV;
+use envs::{FM_WALLETV2_DISABLE_MEMPOOL_SCAN_ENV, FM_WALLETV2_SHRINCS_TREE_DEPTH_ENV};
 use fedimint_core::config::{
     ServerModuleConfig, ServerModuleConsensusConfig, TypedServerModuleConfig,
     TypedServerModuleConsensusConfig,
@@ -77,17 +79,23 @@ use fedimint_walletv2_common::endpoint_constants::{
     CONSENSUS_BLOCK_COUNT_ENDPOINT, CONSENSUS_FEERATE_ENDPOINT, FEDERATION_WALLET_ENDPOINT,
     OUTPUT_INFO_SLICE_ENDPOINT, OUTPUT_INFO_SLICE_SIZE, PENDING_OUTPUTS_ENDPOINT,
     PENDING_TRANSACTION_CHAIN_ENDPOINT, RECEIVE_FEE_ENDPOINT, SEND_FEE_ENDPOINT,
-    TRANSACTION_CHAIN_ENDPOINT, TRANSACTION_ID_ENDPOINT,
+    SHRINCS_KEY_SETS_ENDPOINT, SHRINCS_RECEIVE_FEE_ENDPOINT, TRANSACTION_CHAIN_ENDPOINT,
+    TRANSACTION_ID_ENDPOINT,
+};
+use fedimint_walletv2_common::shrincs::{
+    ShrincsKeySets, ShrincsPublicKey, ShrincsSeed, claim_tweak, is_p2mr,
 };
 /// Re-exported for existing callers; the constants live in the common crate so
 /// that the client can render peg-in confirmation progress against them.
 pub use fedimint_walletv2_common::{BLOCK_COUNT_VOTE_DELAY, CONFIRMATION_FINALITY_DELAY};
 use fedimint_walletv2_common::{
-    FederationWallet, MODULE_CONSENSUS_VERSION, PendingOutputs, TxInfo, WalletInputError,
-    WalletOutputError, descriptor, is_potential_receive, tweak_public_key,
+    FederationWallet, MODULE_CONSENSUS_VERSION, PendingOutputs, TxInfo,
+    UnknownWalletInputVariantError, WalletInputError, WalletOutputError, descriptor,
+    is_potential_receive, tweak_public_key,
 };
 use futures::StreamExt;
 use miniscript::descriptor::Wsh;
+use rand::Rng as _;
 use rand::rngs::OsRng;
 use secp256k1::ecdsa::Signature;
 use secp256k1::{PublicKey, Scalar, SecretKey};
@@ -97,13 +105,16 @@ use tokio::sync::watch;
 use tracing::{debug, info};
 
 use crate::db::{
-    BlockCountVoteKey, BlockCountVotePrefix, FeeRateVoteKey, FeeRateVotePrefix, TxInfoKey,
-    TxInfoPrefix, UnconfirmedTxKey, UnconfirmedTxPrefix, UnsignedTxKey, UnsignedTxPrefix,
+    BlockCountVoteKey, BlockCountVotePrefix, FeeRateVoteKey, FeeRateVotePrefix,
+    ShrincsActiveEpochPrefix, ShrincsKeyPrefix, ShrincsLeafCounterPrefix, ShrincsSignaturesPrefix,
+    ShrincsTxPrefix, ShrincsWalletEpochPrefix, TxInfoKey, TxInfoPrefix, UnconfirmedTxKey,
+    UnconfirmedTxPrefix, UnsignedTxKey, UnsignedTxPrefix,
 };
 use crate::metrics::{
     WALLET_BLOCK_COUNT, WALLET_INOUT_FEES_SATS, WALLET_INOUT_SATS, WALLET_PEGIN_FEES_SATS,
     WALLET_PEGIN_SATS, WALLET_PEGOUT_FEES_SATS, WALLET_PEGOUT_SATS,
 };
+use crate::shrincs::ShrincsInput;
 
 /// Maximum number of blocks the consensus block count can advance in a single
 /// consensus item to limit the work done in one `process_consensus_item` step.
@@ -137,6 +148,16 @@ pub struct FederationTx {
     pub spent_tx_outs: Vec<SpentTxOut>,
     pub vbytes: u64,
     pub fee: Amount,
+}
+
+/// A wallet input reduced to what processing it needs.
+struct Claim {
+    output_index: u64,
+    fee: bitcoin::Amount,
+    /// The value the deposit's script commits to.
+    tweak: sha256::Hash,
+    /// The key that has to sign the transaction.
+    pub_key: secp256k1::PublicKey,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Encodable, Decodable)]
@@ -282,6 +303,66 @@ impl ModuleInit for WalletInit {
                         "Federation Wallet"
                     );
                 }
+                DbKeyPrefix::ShrincsKey => {
+                    push_db_pair_items!(
+                        dbtx,
+                        ShrincsKeyPrefix,
+                        ShrincsKeyKey,
+                        ShrincsPublicKey,
+                        wallet,
+                        "Wallet SHRINCS Keys"
+                    );
+                }
+                DbKeyPrefix::ShrincsLeafCounter => {
+                    push_db_pair_items!(
+                        dbtx,
+                        ShrincsLeafCounterPrefix,
+                        ShrincsLeafCounterKey,
+                        u64,
+                        wallet,
+                        "Wallet SHRINCS Leaf Counters"
+                    );
+                }
+                DbKeyPrefix::ShrincsActiveEpoch => {
+                    push_db_pair_items!(
+                        dbtx,
+                        ShrincsActiveEpochPrefix,
+                        ShrincsActiveEpochKey,
+                        u64,
+                        wallet,
+                        "Wallet SHRINCS Active Epoch"
+                    );
+                }
+                DbKeyPrefix::ShrincsWalletEpoch => {
+                    push_db_pair_items!(
+                        dbtx,
+                        ShrincsWalletEpochPrefix,
+                        ShrincsWalletEpochKey,
+                        u64,
+                        wallet,
+                        "Wallet SHRINCS Wallet Epoch"
+                    );
+                }
+                DbKeyPrefix::ShrincsTx => {
+                    push_db_pair_items!(
+                        dbtx,
+                        ShrincsTxPrefix,
+                        ShrincsTxKey,
+                        Vec<ShrincsInput>,
+                        wallet,
+                        "Wallet SHRINCS Transaction Inputs"
+                    );
+                }
+                DbKeyPrefix::ShrincsSignatures => {
+                    push_db_pair_items!(
+                        dbtx,
+                        ShrincsSignaturesPrefix,
+                        ShrincsSignaturesKey,
+                        Vec<Vec<u8>>,
+                        wallet,
+                        "Wallet SHRINCS Signatures"
+                    );
+                }
             }
         }
 
@@ -312,6 +393,13 @@ impl ServerModuleInit for WalletInit {
                 description: "Set to 1/true to stop scanning the mempool for pending receives. \
                               Peg-in progress is then only reported once a deposit is mined, as \
                               it already is on an esplora backend. Enabled by default.",
+            },
+            EnvVarDoc {
+                name: FM_WALLETV2_SHRINCS_TREE_DEPTH_ENV,
+                description: "Experimental, never use this with real funds. Set during config \
+                              generation to secure the wallet with SHRINCS hash-based signatures. \
+                              The value is the depth of each guardian's tree of one-time keys and \
+                              has to be the same for all guardians.",
             },
         ]
     }
@@ -357,16 +445,45 @@ impl ServerModuleInit for WalletInit {
             .map(|(peer, sk)| (*peer, sk.public_key(secp256k1::SECP256K1)))
             .collect::<BTreeMap<PeerId, PublicKey>>();
 
+        let tree_depth = shrincs::tree_depth_from_env().expect("Invalid SHRINCS tree depth");
+
+        let shrincs_seeds = peers
+            .iter()
+            .map(|peer| (*peer, tree_depth.map(|_| ShrincsSeed(OsRng.r#gen()))))
+            .collect::<BTreeMap<PeerId, Option<ShrincsSeed>>>();
+
+        let consensus = match tree_depth {
+            Some(tree_depth) => {
+                let shrincs_pks = shrincs_seeds
+                    .iter()
+                    .filter_map(|(peer, seed)| {
+                        Some((
+                            *peer,
+                            shrincs::config_public_keys(seed.as_ref()?, tree_depth),
+                        ))
+                    })
+                    .collect();
+
+                WalletConfigConsensus::new_shrincs(
+                    bitcoin_pks,
+                    shrincs::descriptor_from_public_keys(tree_depth, &shrincs_pks)
+                        .expect("Every guardian contributed its keys"),
+                    fee_consensus,
+                    args.network,
+                )
+            }
+            None => WalletConfigConsensus::new(bitcoin_pks, fee_consensus, args.network),
+        };
+
         bitcoin_sks
             .into_iter()
             .map(|(peer, bitcoin_sk)| {
                 let config = WalletConfig {
-                    private: WalletConfigPrivate { bitcoin_sk },
-                    consensus: WalletConfigConsensus::new(
-                        bitcoin_pks.clone(),
-                        fee_consensus.clone(),
-                        args.network,
-                    ),
+                    private: WalletConfigPrivate {
+                        bitcoin_sk,
+                        shrincs_seed: shrincs_seeds.get(&peer).cloned().flatten(),
+                    },
+                    consensus: consensus.clone(),
                 };
 
                 (peer, config.to_erased())
@@ -389,9 +506,55 @@ impl ServerModuleInit for WalletInit {
             .into_iter()
             .collect();
 
+        let tree_depth = shrincs::tree_depth_from_env()?;
+
+        let shrincs_seed = tree_depth.map(|_| ShrincsSeed(OsRng.r#gen()));
+
+        let consensus = match (tree_depth, &shrincs_seed) {
+            (Some(tree_depth), Some(shrincs_seed)) => {
+                ensure!(
+                    args.network != Network::Bitcoin,
+                    "The SHRINCS wallet is experimental and cannot be used on mainnet"
+                );
+
+                // A guardian that is not configured for SHRINCS never takes part
+                // in this exchange, such that the config generation stalls instead
+                // of the guardians ending up with different configurations.
+                let shrincs_pks: BTreeMap<PeerId, (u8, Vec<ShrincsPublicKey>)> = peers
+                    .exchange_encodable((
+                        tree_depth,
+                        shrincs::config_public_keys(shrincs_seed, tree_depth),
+                    ))
+                    .await?
+                    .into_iter()
+                    .collect();
+
+                ensure!(
+                    shrincs_pks.values().all(|(depth, _)| *depth == tree_depth),
+                    "The guardians are configured with different SHRINCS tree depths"
+                );
+
+                let shrincs_pks = shrincs_pks
+                    .into_iter()
+                    .map(|(peer, (_, pks))| (peer, pks))
+                    .collect();
+
+                WalletConfigConsensus::new_shrincs(
+                    bitcoin_pks,
+                    shrincs::descriptor_from_public_keys(tree_depth, &shrincs_pks)?,
+                    fee_consensus,
+                    args.network,
+                )
+            }
+            _ => WalletConfigConsensus::new(bitcoin_pks, fee_consensus, args.network),
+        };
+
         let config = WalletConfig {
-            private: WalletConfigPrivate { bitcoin_sk },
-            consensus: WalletConfigConsensus::new(bitcoin_pks, fee_consensus, args.network),
+            private: WalletConfigPrivate {
+                bitcoin_sk,
+                shrincs_seed,
+            },
+            consensus,
         };
 
         Ok(config.to_erased())
@@ -409,6 +572,28 @@ impl ServerModuleInit for WalletInit {
                 == &config.private.bitcoin_sk.public_key(secp256k1::SECP256K1),
             "Bitcoin wallet private key doesn't match multisig pubkey"
         );
+
+        if let Some(shrincs) = config.consensus.descriptor.shrincs() {
+            for (epoch, key_set) in (0..).zip(&shrincs.key_sets) {
+                ensure!(
+                    key_set.len() == config.consensus.bitcoin_pks.len(),
+                    "SHRINCS key set does not contain a key for every guardian"
+                );
+
+                let seed = config
+                    .private
+                    .shrincs_seed
+                    .as_ref()
+                    .context("A SHRINCS wallet needs a seed in the private config")?;
+
+                let pk = shrincs::signer(seed, epoch, shrincs.tree_depth).public_key();
+
+                ensure!(
+                    key_set.get(identity) == Some(&pk),
+                    "SHRINCS public key doesn't match our private key"
+                );
+            }
+        }
 
         Ok(())
     }
@@ -451,23 +636,26 @@ impl ServerModule for Wallet {
         &'a self,
         dbtx: &mut DatabaseTransaction<'_>,
     ) -> Vec<WalletConsensusItem> {
-        let mut items = dbtx
-            .find_by_prefix(&UnsignedTxPrefix)
-            .await
-            .map(|(key, unsigned_tx)| {
-                let signatures = self.sign_tx(&unsigned_tx);
+        let mut items = if self.shrincs().is_some() {
+            self.shrincs_proposal(dbtx).await
+        } else {
+            dbtx.find_by_prefix(&UnsignedTxPrefix)
+                .await
+                .map(|(key, unsigned_tx)| {
+                    let signatures = self.sign_tx(&unsigned_tx);
 
-                self.verify_signatures(
-                    &unsigned_tx,
-                    &signatures,
-                    self.cfg.private.bitcoin_sk.public_key(secp256k1::SECP256K1),
-                )
-                .expect("Our signatures failed verification against our private key");
+                    self.verify_signatures(
+                        &unsigned_tx,
+                        &signatures,
+                        self.cfg.private.bitcoin_sk.public_key(secp256k1::SECP256K1),
+                    )
+                    .expect("Our signatures failed verification against our private key");
 
-                WalletConsensusItem::Signatures(key.0, signatures)
-            })
-            .collect::<Vec<WalletConsensusItem>>()
-            .await;
+                    WalletConsensusItem::Signatures(key.0, signatures)
+                })
+                .collect::<Vec<WalletConsensusItem>>()
+                .await
+        };
 
         if let Some(status) = self.btc_rpc.status() {
             assert_eq!(status.network, self.cfg.consensus.network);
@@ -532,7 +720,19 @@ impl ServerModule for Wallet {
                 Ok(())
             }
             WalletConsensusItem::Signatures(txid, signatures) => {
+                ensure!(
+                    self.shrincs().is_none(),
+                    "The federation wallet is secured by SHRINCS"
+                );
+
                 self.process_signatures(dbtx, txid, signatures, peer).await
+            }
+            WalletConsensusItem::ShrincsSignatures(txid, signatures) => {
+                self.process_shrincs_signatures(dbtx, txid, signatures, peer)
+                    .await
+            }
+            WalletConsensusItem::ShrincsKey(epoch, pk) => {
+                self.process_shrincs_key(dbtx, epoch, pk, peer).await
             }
             WalletConsensusItem::Default { variant, .. } => Err(anyhow!(
                 "Received wallet consensus item with unknown variant {variant}"
@@ -546,7 +746,7 @@ impl ServerModule for Wallet {
         input: &'b WalletInput,
         _in_point: InPoint,
     ) -> Result<InputMeta, WalletInputError> {
-        let input = input.ensure_v0_ref()?;
+        let input = self.claim(input)?;
 
         if dbtx
             .insert_entry(&SpentOutputKey(input.output_index), &())
@@ -561,16 +761,15 @@ impl ServerModule for Wallet {
             .await
             .ok_or(WalletInputError::UnknownOutputIndex)?;
 
-        let tweaked_pubkey = self
-            .descriptor(&input.tweak.consensus_hash())
-            .script_pubkey();
+        let deposit_epoch = self
+            .script_epoch(dbtx, &tracked_output.script_pubkey, &input.tweak)
+            .await
+            .ok_or(WalletInputError::WrongTweak)?;
 
-        if tracked_output.script_pubkey != tweaked_pubkey {
-            return Err(WalletInputError::WrongTweak);
-        }
+        let plan = self.plan_receive(dbtx, deposit_epoch).await;
 
         let consensus_receive_fee = self
-            .receive_fee(dbtx)
+            .consensus_fee(dbtx, plan.vbytes)
             .await
             .ok_or(WalletInputError::NoConsensusFeerateAvailable)?;
 
@@ -615,7 +814,9 @@ impl ServerModule for Wallet {
                 ],
                 output: vec![TxOut {
                     value: change_value,
-                    script_pubkey: self.descriptor(&wallet.consensus_hash()).script_pubkey(),
+                    script_pubkey: self
+                        .change_script_pubkey(dbtx, &wallet.consensus_hash())
+                        .await,
                 }],
             };
 
@@ -643,12 +844,15 @@ impl ServerModule for Wallet {
                     txid: tx.compute_txid(),
                     input: wallet.value,
                     output: change_value,
-                    vbytes: self.cfg.consensus.receive_tx_vbytes,
+                    vbytes: plan.vbytes,
                     fee: input.fee,
                     created,
                 },
             )
             .await;
+
+            self.shrincs_commit_plan(dbtx, tx.compute_txid(), &plan)
+                .await;
 
             dbtx.insert_new_entry(
                 &UnsignedTxKey(tx.compute_txid()),
@@ -661,10 +865,10 @@ impl ServerModule for Wallet {
                         },
                         SpentTxOut {
                             value: tracked_output.value,
-                            tweak: input.tweak.consensus_hash(),
+                            tweak: input.tweak,
                         },
                     ],
-                    vbytes: self.cfg.consensus.receive_tx_vbytes,
+                    vbytes: plan.vbytes,
                     fee: input.fee,
                 },
             )
@@ -675,10 +879,12 @@ impl ServerModule for Wallet {
                 &FederationWallet {
                     value: tracked_output.value,
                     outpoint: tracked_outpoint,
-                    tweak: input.tweak.consensus_hash(),
+                    tweak: input.tweak,
                 },
             )
             .await;
+
+            self.shrincs_set_wallet_epoch(dbtx, deposit_epoch).await;
         }
 
         let amount = output_value
@@ -696,7 +902,7 @@ impl ServerModule for Wallet {
                 amounts: Amounts::new_bitcoin(amount),
                 fees: Amounts::new_bitcoin(fee),
             },
-            pub_key: input.tweak,
+            pub_key: input.pub_key,
         })
     }
 
@@ -717,8 +923,10 @@ impl ServerModule for Wallet {
             .await
             .ok_or(WalletOutputError::NoFederationUTXO)?;
 
+        let plan = self.plan_send(dbtx).await;
+
         let consensus_send_fee = self
-            .send_fee(dbtx)
+            .consensus_fee(dbtx, plan.vbytes)
             .await
             .ok_or(WalletOutputError::NoConsensusFeerateAvailable)?;
 
@@ -761,7 +969,9 @@ impl ServerModule for Wallet {
             output: vec![
                 TxOut {
                     value: change_value,
-                    script_pubkey: self.descriptor(&wallet.consensus_hash()).script_pubkey(),
+                    script_pubkey: self
+                        .change_script_pubkey(dbtx, &wallet.consensus_hash())
+                        .await,
                 },
                 TxOut {
                     value: output.value,
@@ -794,12 +1004,15 @@ impl ServerModule for Wallet {
                 txid: tx.compute_txid(),
                 input: wallet.value,
                 output: change_value,
-                vbytes: self.cfg.consensus.send_tx_vbytes,
+                vbytes: plan.vbytes,
                 fee: output.fee,
                 created,
             },
         )
         .await;
+
+        self.shrincs_commit_plan(dbtx, tx.compute_txid(), &plan)
+            .await;
 
         dbtx.insert_new_entry(&TxInfoIndexKey(outpoint), &tx_index)
             .await;
@@ -812,7 +1025,7 @@ impl ServerModule for Wallet {
                     value: wallet.value,
                     tweak: wallet.tweak,
                 }],
-                vbytes: self.cfg.consensus.send_tx_vbytes,
+                vbytes: plan.vbytes,
                 fee: output.fee,
             },
         )
@@ -943,6 +1156,24 @@ impl ServerModule for Wallet {
                 }
             },
             public_api_endpoint! {
+                SHRINCS_KEY_SETS_ENDPOINT,
+                ApiVersion::new(0, 3),
+                async |module: &Wallet, context, _params: ()| -> ShrincsKeySets {
+                    let db = context.db();
+                    let mut dbtx = db.begin_transaction_nc().await;
+                    Ok(module.shrincs_key_sets(&mut dbtx).await)
+                }
+            },
+            public_api_endpoint! {
+                SHRINCS_RECEIVE_FEE_ENDPOINT,
+                ApiVersion::new(0, 3),
+                async |module: &Wallet, context, params: u64| -> Option<Amount> {
+                    let db = context.db();
+                    let mut dbtx = db.begin_transaction_nc().await;
+                    Ok(module.shrincs_receive_fee(&mut dbtx, params).await)
+                }
+            },
+            public_api_endpoint! {
                 PENDING_OUTPUTS_ENDPOINT,
                 ApiVersion::new(0, 2),
                 async |module: &Wallet, _context, _params: ()| -> PendingOutputs {
@@ -956,7 +1187,7 @@ impl ServerModule for Wallet {
     }
 
     fn supported_api_versions(&self) -> MultiApiVersion {
-        MultiApiVersion::try_from_iter([ApiVersion::new(0, 2)])
+        MultiApiVersion::try_from_iter([ApiVersion::new(0, 3)])
             .expect("walletv2 declares one API version per major version")
     }
 }
@@ -978,6 +1209,13 @@ pub struct Wallet {
     /// database, and it is cheap to rebuild from a handful of blocks on
     /// restart.
     pending_outputs: watch::Receiver<PendingOutputs>,
+    /// Our SHRINCS keys by key epoch with their trees of one-time keys,
+    /// derived on first use.
+    shrincs_keys: Mutex<BTreeMap<u64, Arc<shrincs::Signer>>>,
+    /// Our SHRINCS signatures for pending transactions that consensus has not
+    /// ordered yet. A signature is a pure function of consensus state, this
+    /// only saves us from recomputing it for every proposal.
+    shrincs_signatures: Mutex<BTreeMap<Txid, Vec<Vec<u8>>>>,
 }
 
 impl Wallet {
@@ -1005,6 +1243,8 @@ impl Wallet {
             btc_rpc,
             db: db.clone(),
             pending_outputs,
+            shrincs_keys: Mutex::new(BTreeMap::new()),
+            shrincs_signatures: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1347,13 +1587,69 @@ impl Wallet {
     }
 
     pub async fn send_fee(&self, dbtx: &mut DatabaseTransaction<'_>) -> Option<Amount> {
-        self.consensus_fee(dbtx, self.cfg.consensus.send_tx_vbytes)
-            .await
+        let vbytes = self.plan_send(dbtx).await.vbytes;
+
+        self.consensus_fee(dbtx, vbytes).await
     }
 
+    /// The fee for claiming a deposit. For a wallet secured by SHRINCS this is
+    /// the fee for a deposit made to an address of the active key epoch.
     pub async fn receive_fee(&self, dbtx: &mut DatabaseTransaction<'_>) -> Option<Amount> {
-        self.consensus_fee(dbtx, self.cfg.consensus.receive_tx_vbytes)
-            .await
+        let deposit_epoch = match self.shrincs() {
+            Some(..) => self.shrincs_active_epoch(dbtx).await,
+            None => 0,
+        };
+
+        let vbytes = self.plan_receive(dbtx, deposit_epoch).await.vbytes;
+
+        self.consensus_fee(dbtx, vbytes).await
+    }
+
+    /// The key epoch whose keys together with the tweak yield the script. A
+    /// P2WSH wallet only ever has a single set of keys.
+    async fn script_epoch(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+        script: &ScriptBuf,
+        tweak: &sha256::Hash,
+    ) -> Option<u64> {
+        if self.shrincs().is_some() {
+            return self.shrincs_script_epoch(dbtx, script, tweak).await;
+        }
+
+        (self.descriptor(tweak).script_pubkey() == *script).then_some(0)
+    }
+
+    /// The parts of a wallet input common to all its versions, once the
+    /// version is checked to match the federation's wallet and the claim key
+    /// is checked to authorize the key signing the transaction.
+    fn claim(&self, input: &WalletInput) -> Result<Claim, WalletInputError> {
+        match (input, self.cfg.consensus.descriptor.shrincs()) {
+            (WalletInput::V0(input), None) => Ok(Claim {
+                output_index: input.output_index,
+                fee: input.fee,
+                tweak: input.tweak.consensus_hash(),
+                pub_key: input.tweak,
+            }),
+            (WalletInput::V1(input), Some(..)) => {
+                if !shrincs::verify_claim(input) {
+                    return Err(WalletInputError::InvalidClaimSignature);
+                }
+
+                Ok(Claim {
+                    output_index: input.output_index,
+                    fee: input.fee,
+                    tweak: claim_tweak(&input.claim_pk, input.grind),
+                    pub_key: input.auth_key,
+                })
+            }
+            (WalletInput::V0(..) | WalletInput::V1(..), ..) => {
+                Err(WalletInputError::WrongInputVariant)
+            }
+            (WalletInput::Default { variant, .. }, ..) => {
+                Err(UnknownWalletInputVariantError { variant: *variant }.into())
+            }
+        }
     }
 
     fn descriptor(&self, tweak: &sha256::Hash) -> Wsh<secp256k1::PublicKey> {
@@ -1481,7 +1777,12 @@ impl Wallet {
         dbtx.find_by_range(OutputKey(start_index)..OutputKey(end_index))
             .await
             .filter_map(|entry| {
-                std::future::ready(entry.1.1.script_pubkey.is_p2wsh().then(|| OutputInfo {
+                let is_receive = match self.shrincs() {
+                    Some(..) => is_p2mr(&entry.1.1.script_pubkey),
+                    None => entry.1.1.script_pubkey.is_p2wsh(),
+                };
+
+                std::future::ready(is_receive.then(|| OutputInfo {
                     index: entry.0.0,
                     script: entry.1.1.script_pubkey,
                     value: entry.1.1.value,
@@ -1574,6 +1875,11 @@ impl Wallet {
     /// Export recovery keys for federation shutdown. Returns None if the
     /// federation wallet has not been initialized yet.
     pub async fn recovery_keys_ui(&self) -> Option<(BTreeMap<PeerId, String>, String)> {
+        // The secp256k1 keys are not part of a SHRINCS wallet's script.
+        if self.shrincs().is_some() {
+            return None;
+        }
+
         let wallet = self.federation_wallet_ui().await?;
 
         let pks = self

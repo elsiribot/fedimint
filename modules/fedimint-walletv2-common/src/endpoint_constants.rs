@@ -8,6 +8,8 @@ pub const OUTPUT_INFO_SLICE_ENDPOINT: &str = "output_info_slice";
 pub const PENDING_TRANSACTION_CHAIN_ENDPOINT: &str = "pending_transaction_chain";
 pub const TRANSACTION_CHAIN_ENDPOINT: &str = "transaction_chain";
 pub const PENDING_OUTPUTS_ENDPOINT: &str = "pending_outputs";
+pub const SHRINCS_KEY_SETS_ENDPOINT: &str = "shrincs_key_sets";
+pub const SHRINCS_RECEIVE_FEE_ENDPOINT: &str = "shrincs_receive_fee";
 
 /// Maximum page size for output information.
 pub const OUTPUT_INFO_SLICE_SIZE: u64 = 1_000;

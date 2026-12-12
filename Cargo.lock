@@ -926,6 +926,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bdk_shrincs"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9db4daa404bf3205fe37f8c227b9a39cc911323ec91c103192b882cb2d859bd"
+dependencies = [
+ "bitcoin_hashes",
+]
+
+[[package]]
 name = "bdk_wallet"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5070,6 +5079,7 @@ version = "0.14.0-alpha"
 dependencies = [
  "async-stream",
  "async-trait",
+ "bdk_shrincs",
  "bitcoin",
  "clap",
  "erased-serde",
@@ -5095,6 +5105,7 @@ dependencies = [
 name = "fedimint-walletv2-common"
 version = "0.14.0-alpha"
 dependencies = [
+ "anyhow",
  "bitcoin",
  "fedimint-core",
  "miniscript",
@@ -5110,7 +5121,9 @@ version = "0.14.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bdk_shrincs",
  "bitcoin",
+ "bitcoincore-rpc",
  "erased-serde",
  "fedimint-core",
  "fedimint-logging",

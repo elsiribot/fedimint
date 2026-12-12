@@ -9,6 +9,7 @@ use fedimint_core::{Amount, PeerId, plugin_types_trait_impl_config, weight_to_vb
 use secp256k1::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 
+use crate::shrincs::{ShrincsDescriptor, ShrincsSeed, tx_vbytes};
 use crate::{WalletCommonInit, descriptor};
 
 plugin_types_trait_impl_config!(
@@ -28,6 +29,10 @@ pub struct WalletConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WalletConfigPrivate {
     pub bitcoin_sk: SecretKey,
+    /// The secret our SHRINCS keys are derived from, if the federation wallet
+    /// is secured by SHRINCS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shrincs_seed: Option<ShrincsSeed>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Encodable, Decodable)]
@@ -133,6 +138,47 @@ impl WalletConfigConsensus {
     }
 }
 
+impl WalletConfigConsensus {
+    /// The configuration of a federation whose wallet is secured by SHRINCS
+    /// signatures. The transaction sizes assume that every input is signed
+    /// with compact stateful signatures; a transaction falling back to
+    /// stateless signatures is charged for its actual size.
+    ///
+    /// The secp256k1 keys are not part of the federation's script. They are
+    /// kept since the guardians derive their SHRINCS keys from the
+    /// corresponding secret keys.
+    pub fn new_shrincs(
+        bitcoin_pks: BTreeMap<PeerId, PublicKey>,
+        shrincs: ShrincsDescriptor,
+        fee_consensus: FeeConsensus,
+        network: Network,
+    ) -> Self {
+        assert_ne!(
+            network,
+            Network::Bitcoin,
+            "The SHRINCS wallet is experimental and its outputs are not secure on mainnet"
+        );
+
+        let pks = shrincs
+            .key_sets
+            .first()
+            .expect("The configuration contains the first key epoch");
+
+        let signature_size = shrincs.stateful_signature_size();
+
+        Self {
+            bitcoin_pks,
+            send_tx_vbytes: tx_vbytes(pks, &[signature_size], 2),
+            receive_tx_vbytes: tx_vbytes(pks, &[signature_size, signature_size], 1),
+            descriptor: WalletDescriptor::Shrincs(shrincs),
+            feerate_base: 250,
+            dust_limit: bitcoin::Amount::from_sat(10_000),
+            fee_consensus,
+            network,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize, Deserialize, Encodable, Decodable)]
 pub struct FeeConsensus {
     pub base: Amount,
@@ -218,11 +264,22 @@ fn test_fee_consensus() {
     );
 }
 
-/// Which kind of bitcoin descriptor the federation uses. Currently only `Wsh`
-/// is defined, we can expand in the future.
+/// Which kind of bitcoin descriptor the federation uses.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, Encodable, Decodable)]
 pub enum WalletDescriptor {
+    /// A P2WSH sorted multisig of tweaked secp256k1 keys.
     Wsh,
+    /// An experimental P2MR multisig of SHRINCS hash-based keys.
+    Shrincs(ShrincsDescriptor),
+}
+
+impl WalletDescriptor {
+    pub fn shrincs(&self) -> Option<&ShrincsDescriptor> {
+        match self {
+            Self::Wsh => None,
+            Self::Shrincs(shrincs) => Some(shrincs),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, Encodable, Decodable)]

@@ -17,6 +17,10 @@ path = "bin/tests.rs"
 name = "fedimint_walletv2_tests"
 path = "tests/tests.rs"
 
+[[test]]
+name = "fedimint_walletv2_shrincs_tests"
+path = "tests/shrincs.rs"
+
 [dependencies]
 anyhow = { workspace = true }
 async-stream = { workspace = true }

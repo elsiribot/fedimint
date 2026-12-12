@@ -17,15 +17,15 @@ mod receive_sm;
 mod send_sm;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use api::WalletFederationApi;
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::{Address, ScriptBuf};
 use db::{
-    NextOutputIndexKey, ValidAddressIndexAccountPrefix, ValidAddressIndexKey,
-    ValidAddressIndexPrefix,
+    NextOutputIndexKey, ShrincsKeySetKey, ShrincsKeySetPrefix, ValidAddressIndexAccountPrefix,
+    ValidAddressIndexKey, ValidAddressIndexPrefix,
 };
 use events::{ReceivePaymentEvent, SendPaymentEvent};
 use fedimint_api_client::api::{DynModuleApi, FederationError, FederationResult};
@@ -59,10 +59,14 @@ use fedimint_eventlog::{Event, EventLogId};
 use fedimint_logging::LOG_CLIENT_MODULE_WALLETV2;
 use fedimint_walletv2_common::config::WalletClientConfig;
 use fedimint_walletv2_common::endpoint_constants::OUTPUT_INFO_SLICE_SIZE;
+use fedimint_walletv2_common::shrincs::{
+    self, CLAIM_CONTEXT, KeySet, ShrincsKeySets, ShrincsPublicKey, claim_message, claim_tweak,
+    epoch_start_index, index_claim_key, index_epoch, index_grind, next_claim_key_start_index,
+};
 use fedimint_walletv2_common::{
     BLOCK_COUNT_VOTE_DELAY, KIND, OutputInfo, PendingOutput, PendingOutputs, StandardScript,
-    TxInfo, WalletCommonInit, WalletInput, WalletInputV0, WalletModuleTypes, WalletOutput,
-    WalletOutputV0, descriptor, is_potential_receive,
+    TxInfo, WalletCommonInit, WalletInput, WalletInputV0, WalletInputV1, WalletModuleTypes,
+    WalletOutput, WalletOutputV0, descriptor, is_potential_receive,
 };
 use futures::StreamExt;
 use receive_sm::{ReceiveSMCommon, ReceiveSMState, ReceiveStateMachine};
@@ -221,6 +225,14 @@ pub struct WalletClientModule {
     client_ctx: ClientContext<Self>,
     db: Database,
     module_api: DynModuleApi,
+    /// The guardians' SHRINCS keys by key epoch, for a wallet secured by
+    /// SHRINCS. Holds the epochs of the configuration and every epoch the
+    /// federation has published since.
+    shrincs_key_sets: Arc<RwLock<BTreeMap<u64, KeySet>>>,
+    /// Our SHRINCS claim public keys by account and claim key number. A key
+    /// takes a few milliseconds to derive and the scanner derives every
+    /// address again on each pass.
+    claim_pks: Arc<Mutex<BTreeMap<(usize, u64), ShrincsPublicKey>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -315,6 +327,24 @@ impl ClientModuleInit for WalletClientInit {
         &self,
         args: &ClientModuleInitArgs<Self>,
     ) -> Result<Self::Module, ClientModuleError> {
+        let mut shrincs_key_sets = BTreeMap::new();
+
+        if let Some(shrincs) = args.cfg().descriptor.shrincs() {
+            shrincs_key_sets.extend((0..).zip(shrincs.key_sets.iter().cloned()));
+
+            let published = args
+                .db()
+                .begin_transaction_nc()
+                .await
+                .find_by_prefix(&ShrincsKeySetPrefix)
+                .await
+                .map(|(key, key_set)| (key.0, key_set))
+                .collect::<Vec<(u64, KeySet)>>()
+                .await;
+
+            shrincs_key_sets.extend(published);
+        }
+
         let module = WalletClientModule {
             account_secrets: Account::ALL
                 .map(|account| args.module_root_secret().derive_account_secret(account)),
@@ -323,6 +353,8 @@ impl ClientModuleInit for WalletClientInit {
             client_ctx: args.context(),
             db: args.db().clone(),
             module_api: args.module_api().clone(),
+            shrincs_key_sets: Arc::new(RwLock::new(shrincs_key_sets)),
+            claim_pks: Arc::new(Mutex::new(BTreeMap::new())),
         };
 
         module.spawn_output_scanner(args.task_group(), args.client_span());
@@ -336,6 +368,11 @@ impl ClientModuleInit for WalletClientInit {
 }
 
 impl WalletClientModule {
+    /// Returns the wallet module's client configuration.
+    pub fn config(&self) -> &WalletClientConfig {
+        &self.cfg
+    }
+
     /// Returns the Bitcoin network for this federation.
     pub fn get_network(&self) -> bitcoin::Network {
         self.cfg.network
@@ -475,6 +512,31 @@ impl WalletClientModule {
         // `gross_up` rounded up to whole satoshis, so the largest affordable
         // amount already sits on a satoshi boundary; no value is lost here.
         Ok(bitcoin::Amount::from_sat(max.msats.div_ceil(1000)))
+    }
+
+    /// The key epochs of a federation wallet secured by SHRINCS: the epoch
+    /// new receive addresses commit to and every epoch whose keys the
+    /// guardians have published. Empty for a P2WSH wallet.
+    pub async fn shrincs_key_sets(&self) -> FederationResult<ShrincsKeySets> {
+        self.module_api.shrincs_key_sets().await
+    }
+
+    /// The key epoch one of our receive addresses commits to, or `None` if
+    /// the address is not one of ours. This is always the first epoch for a
+    /// P2WSH wallet.
+    pub async fn address_key_epoch(&self, address: &Address) -> Option<u64> {
+        self.address_index(address)
+            .await
+            .map(|(_, index)| index_epoch(index))
+    }
+
+    /// The fee for claiming a deposit to an address of the given key epoch of
+    /// a federation wallet secured by SHRINCS.
+    pub async fn shrincs_receive_fee(
+        &self,
+        epoch: u64,
+    ) -> FederationResult<Option<bitcoin::Amount>> {
+        self.module_api.shrincs_receive_fee(epoch).await
     }
 
     /// Fetch the current fee required to claim an onchain deposit (peg-in).
@@ -977,14 +1039,200 @@ impl WalletClientModule {
     }
 
     fn derive_address(&self, account: Account, index: u64) -> Address {
-        descriptor(
-            &self.cfg.bitcoin_pks,
-            &self
-                .derive_tweak(account, index)
-                .public_key()
-                .consensus_hash(),
+        if self.cfg.descriptor.shrincs().is_some() {
+            let tweak = claim_tweak(&self.claim_pk(account, index), index_grind(index));
+
+            // The address index selects the key epoch the address commits to.
+            let key_sets = self.shrincs_key_sets.read().expect("Lock is not poisoned");
+
+            let key_set = key_sets
+                .get(&index_epoch(index))
+                .expect("We only derive addresses for known key epochs");
+
+            return shrincs::address(key_set, &tweak, self.cfg.network);
+        }
+
+        let tweak = self
+            .derive_tweak(account, index)
+            .public_key()
+            .consensus_hash();
+
+        descriptor(&self.cfg.bitcoin_pks, &tweak).address(self.cfg.network)
+    }
+
+    /// Fetch the federation's SHRINCS key epochs, remember the ones we have
+    /// not seen yet and return the epoch new addresses should commit to.
+    async fn sync_shrincs_key_sets(&self) -> FederationResult<u64> {
+        let key_sets = self.module_api.shrincs_key_sets().await?;
+
+        let published = {
+            let known = self.shrincs_key_sets.read().expect("Lock is not poisoned");
+
+            key_sets
+                .key_sets
+                .into_iter()
+                .filter(|(epoch, _)| !known.contains_key(epoch))
+                .collect::<Vec<(u64, KeySet)>>()
+        };
+
+        if !published.is_empty() {
+            let mut dbtx = self.db.begin_transaction().await;
+
+            for (epoch, key_set) in &published {
+                dbtx.insert_entry(&ShrincsKeySetKey(*epoch), key_set).await;
+            }
+
+            dbtx.commit_tx().await;
+
+            self.shrincs_key_sets
+                .write()
+                .expect("Lock is not poisoned")
+                .extend(published);
+        }
+
+        Ok(key_sets.active_epoch)
+    }
+
+    /// Make sure every account has a valid address index in every key epoch
+    /// up to and including the given one. The highest index is the address
+    /// handed out next, so this is what moves receives to a new epoch's
+    /// keys, while the indices of older epochs keep their deposits claimable.
+    ///
+    /// Returns false if the task group is shutting down.
+    async fn seed_address_indices(&self, epoch: u64, handle: &TaskHandle) -> bool {
+        // Every account is seeded, not just the ones the user has opened:
+        // a restored seed may have been paid into any of them, and an
+        // account whose frontier was never derived would never be scanned
+        // for. Not filtered by what the primary module supports: this runs
+        // from `init`, before the client handle the query needs is set.
+        //
+        // Each account reads its stored index with a short-lived transaction,
+        // runs the search with no transaction open, and inserts the result in
+        // its own short transaction. This avoids holding a transaction snapshot
+        // across a long-running CPU-bound search that might outlive RocksDB's
+        // retained write history, causing a SnapshotTooOld error and panic on
+        // commit. See: https://github.com/fedimint/fedimint/issues/9202
+        for account in Account::ALL {
+            for epoch in 0..=epoch {
+                let address_index_exists = {
+                    let mut dbtx = self.db.begin_transaction_nc().await;
+                    dbtx.find_by_range(
+                        ValidAddressIndexKey(account, epoch_start_index(epoch))
+                            ..ValidAddressIndexKey(account, epoch_start_index(epoch + 1)),
+                    )
+                    .await
+                    .next()
+                    .await
+                    .is_some()
+                };
+
+                if address_index_exists {
+                    continue;
+                }
+
+                let Some(index) = self
+                    .next_valid_index(account, epoch_start_index(epoch), handle)
+                    .await
+                else {
+                    return false;
+                };
+
+                let mut dbtx = self.db.begin_transaction().await;
+                dbtx.insert_entry(&ValidAddressIndexKey(account, index), &())
+                    .await;
+                dbtx.commit_tx().await;
+            }
+        }
+
+        true
+    }
+
+    /// The SHRINCS key that claims deposits to the address at this index of
+    /// a wallet secured by SHRINCS. It only ever signs statelessly, so it is
+    /// safe to use for any number of deposits and from any number of devices.
+    fn claim_key(
+        &self,
+        account: Account,
+        index: u64,
+    ) -> (bdk_shrincs::SecretKey, ShrincsPublicKey) {
+        let seed = self.account_secrets[usize::from(account.index())]
+            .child_key(ChildId(index_claim_key(index)))
+            .to_random_bytes();
+
+        // We never sign with the tree of one-time keys, so it is as small as
+        // the scheme allows.
+        let (sk, pk) = bdk_shrincs::keygen(&seed, bdk_shrincs::Structure::unbalanced(1))
+            .expect("The structure is valid");
+
+        (sk, ShrincsPublicKey(pk.to_bytes()))
+    }
+
+    fn claim_pk(&self, account: Account, index: u64) -> ShrincsPublicKey {
+        let mut claim_pks = self.claim_pks.lock().expect("Lock is not poisoned");
+
+        *claim_pks
+            .entry((usize::from(account.index()), index_claim_key(index)))
+            .or_insert_with(|| self.claim_key(account, index).1)
+    }
+
+    /// The index to start searching the address following the one at this
+    /// index from. In a wallet secured by SHRINCS every address has its own
+    /// claim key, so the search moves on to the next one.
+    fn next_address_start_index(&self, index: u64) -> u64 {
+        if self.cfg.descriptor.shrincs().is_some() {
+            next_claim_key_start_index(index)
+        } else {
+            index + 1
+        }
+    }
+
+    /// The input claiming an output along with the key that has to sign the
+    /// transaction it is part of.
+    fn claim_input(
+        &self,
+        account: Account,
+        address_index: u64,
+        output_index: u64,
+        fee: bitcoin::Amount,
+    ) -> (WalletInput, Keypair) {
+        if self.cfg.descriptor.shrincs().is_none() {
+            let tweak = self.derive_tweak(account, address_index);
+
+            let input = WalletInput::V0(WalletInputV0 {
+                output_index,
+                fee,
+                tweak: tweak.public_key(),
+            });
+
+            return (input, tweak);
+        }
+
+        // The claim key delegates this one claim to a key we use only once.
+        // The transaction format only knows elliptic curve signatures, so
+        // that key signs the transaction.
+        let auth_key = Keypair::new(secp256k1::SECP256K1, &mut secp256k1::rand::thread_rng());
+
+        let (secret_key, claim_pk) = self.claim_key(account, address_index);
+
+        let signature = bdk_shrincs::sign(
+            &claim_message(output_index, fee, &auth_key.public_key()),
+            CLAIM_CONTEXT,
+            &secret_key,
+            None,
+            None,
         )
-        .address(self.cfg.network)
+        .expect("The context is short enough");
+
+        let input = WalletInput::V1(WalletInputV1 {
+            output_index,
+            fee,
+            claim_pk,
+            grind: index_grind(address_index),
+            auth_key: auth_key.public_key(),
+            signature,
+        });
+
+        (input, auth_key)
     }
 
     fn derive_tweak(&self, account: Account, index: u64) -> Keypair {
@@ -1047,13 +1295,11 @@ impl WalletClientModule {
     ) -> Option<(OperationId, TransactionId)> {
         let operation_id = OperationId::new_random();
 
+        let (input, key) = self.claim_input(account, address_index, output_index, fee);
+
         let client_input = ClientInput::<WalletInput> {
-            input: WalletInput::V0(WalletInputV0 {
-                output_index,
-                fee,
-                tweak: self.derive_tweak(account, address_index).public_key(),
-            }),
-            keys: vec![self.derive_tweak(account, address_index)],
+            input,
+            keys: vec![key],
             amounts: Amounts::new_bitcoin(Amount::from_sats(value.checked_sub(fee)?.to_sat())),
         };
 
@@ -1117,43 +1363,45 @@ impl WalletClientModule {
         let handle = task_group.make_handle();
 
         task_group.spawn_cancellable_with_span(client_span.clone(), "output-scanner", async move {
-            // Every account is seeded, not just the ones the user has opened:
-            // a restored seed may have been paid into any of them, and an
-            // account whose frontier was never derived would never be scanned
-            // for. Not filtered by what the primary module supports: this runs
-            // from `init`, before the client handle the query needs is set.
-            //
-            // Each account reads its stored index with a short-lived transaction,
-            // runs the search with no transaction open, and inserts the result in
-            // its own short transaction. This avoids holding a transaction snapshot
-            // across a long-running CPU-bound search that might outlive RocksDB's
-            // retained write history, causing a SnapshotTooOld error and panic on
-            // commit. See: https://github.com/fedimint/fedimint/issues/9202
-            for account in Account::ALL {
-                let address_index_exists = {
-                    let mut dbtx = module.db.begin_transaction().await;
-                    dbtx.find_by_prefix(&ValidAddressIndexAccountPrefix(account))
-                        .await
-                        .next()
-                        .await
-                        .is_some()
-                };
+            let is_shrincs = module.cfg.descriptor.shrincs().is_some();
 
-                if address_index_exists {
-                    continue;
+            // A wallet secured by SHRINCS rotates its keys, so which addresses
+            // to derive is only known once the federation told us its current
+            // key epoch. Until then no address is handed out.
+            let mut seeded_epoch = None;
+
+            if !is_shrincs {
+                if !module.seed_address_indices(0, &handle).await {
+                    return;
                 }
 
-                let Some(index) = module.next_valid_index(account, 0, &handle).await else {
-                    return;
-                };
-
-                let mut dbtx = module.db.begin_transaction().await;
-                dbtx.insert_new_entry(&ValidAddressIndexKey(account, index), &())
-                    .await;
-                dbtx.commit_tx().await;
+                seeded_epoch = Some(0);
             }
 
             loop {
+                if is_shrincs {
+                    match module.sync_shrincs_key_sets().await {
+                        Ok(active_epoch) => {
+                            if seeded_epoch < Some(active_epoch) {
+                                if !module.seed_address_indices(active_epoch, &handle).await {
+                                    return;
+                                }
+
+                                seeded_epoch = Some(active_epoch);
+                            }
+                        }
+                        Err(e) => {
+                            warn!(target: LOG_CLIENT_MODULE_WALLETV2, "Failed to fetch key epochs: {e}");
+                        }
+                    }
+
+                    if seeded_epoch.is_none() {
+                        sleep(fedimint_walletv2_common::sleep_duration()).await;
+
+                        continue;
+                    }
+                }
+
                 match module.check_outputs(&handle).await {
                     Ok(skip_wait) => {
                         if skip_wait {
@@ -1194,13 +1442,14 @@ impl WalletClientModule {
             })
             .collect();
 
-        // Highest index reached per account, so a match on one account's
-        // frontier extends that account rather than the whole table's.
-        let mut frontier: BTreeMap<Account, u64> = BTreeMap::new();
+        // Highest index reached per account and key epoch, so a match on one
+        // account's frontier extends that account rather than the whole
+        // table's. A P2WSH wallet only ever uses the first key epoch.
+        let mut frontier: BTreeMap<(Account, u64), u64> = BTreeMap::new();
 
         for &(account, i) in &valid_indices {
             frontier
-                .entry(account)
+                .entry((account, index_epoch(i)))
                 .and_modify(|highest| *highest = (*highest).max(i))
                 .or_insert(i);
         }
@@ -1232,14 +1481,20 @@ impl WalletClientModule {
                     return Ok(false);
                 }
 
+                let epoch = index_epoch(address_index);
+
                 let next_address_index = *frontier
-                    .get(&account)
+                    .get(&(account, epoch))
                     .expect("every account in the map has a frontier");
 
                 // If we used this account's highest valid index, add its next
                 if address_index == next_address_index {
                     let Some(index) = self
-                        .next_valid_index(account, next_address_index + 1, handle)
+                        .next_valid_index(
+                            account,
+                            self.next_address_start_index(next_address_index),
+                            handle,
+                        )
                         .await
                     else {
                         return Ok(false);
@@ -1252,7 +1507,7 @@ impl WalletClientModule {
 
                     dbtx.commit_tx_result().await?;
 
-                    frontier.insert(account, index);
+                    frontier.insert((account, epoch), index);
 
                     address_map.insert(
                         self.derive_address(account, index).script_pubkey(),
@@ -1309,11 +1564,16 @@ impl WalletClientModule {
             return Ok(false);
         }
 
-        let receive_fee = self
-            .module_api
-            .receive_fee()
-            .await?
-            .ok_or(ProcessOutputError::NoFeerate)?;
+        // Claiming a deposit to an exhausted key epoch of a wallet secured by
+        // SHRINCS costs more, so the fee depends on the address's epoch.
+        let receive_fee = if self.cfg.descriptor.shrincs().is_some() {
+            self.module_api
+                .shrincs_receive_fee(index_epoch(address_index))
+                .await?
+        } else {
+            self.module_api.receive_fee().await?
+        }
+        .ok_or(ProcessOutputError::NoFeerate)?;
 
         if let Some((operation_id, txid)) = self
             .receive_output(
