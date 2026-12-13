@@ -28,6 +28,13 @@ const SIGNET_4_CHAIN_ID_STR: &str =
 const MUTINYNET_CHAIN_ID_STR: &str =
     "000002855893a0a9b24eaffc5efc770558a326fee4fc10c9da22fc19cd2954f9";
 
+// <https://mempool.shrincsnet.com/api/block-height/1>
+const SHRINCSNET_CHAIN_ID_STR: &str =
+    "000001723d91eb85aab7bf877ed5c62ac000e4791376fb55f299ded4b5c865b2";
+
+/// The feerate we assume on a test network whose node cannot estimate one.
+const TEST_NETWORK_FALLBACK_FEERATE: Feerate = Feerate { sats_per_kvb: 1000 };
+
 /// Derives the Bitcoin network from a chain ID (block height 1 block hash).
 ///
 /// Returns the corresponding `Network` for well-known genesis hashes,
@@ -38,6 +45,7 @@ pub fn network_from_chain_id(chain_id: ChainId) -> Network {
         TESTNET_CHAIN_ID_STR => Network::Testnet,
         SIGNET_4_CHAIN_ID_STR => Network::Signet,
         MUTINYNET_CHAIN_ID_STR => Network::Signet,
+        SHRINCSNET_CHAIN_ID_STR => Network::Signet,
         _ => {
             // Unknown genesis hash - treat as regtest/custom network
             Network::Regtest
@@ -102,10 +110,16 @@ impl ServerBitcoinRpcMonitor {
         let block_count = rpc.get_block_count().await?;
         let sync_progress = rpc.get_sync_progress().await?;
 
-        let fee_rate = if network == Network::Regtest {
-            Some(Feerate { sats_per_kvb: 1000 })
-        } else {
-            rpc.get_feerate().await?
+        let fee_rate = match network {
+            Network::Regtest => Some(TEST_NETWORK_FALLBACK_FEERATE),
+            Network::Bitcoin => rpc.get_feerate().await?,
+            // A quiet test network does not have enough transactions for
+            // its nodes to estimate a feerate.
+            _ => Some(
+                rpc.get_feerate()
+                    .await?
+                    .unwrap_or(TEST_NETWORK_FALLBACK_FEERATE),
+            ),
         };
 
         Ok(ServerBitcoinRpcStatus {
