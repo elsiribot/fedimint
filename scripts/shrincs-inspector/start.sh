@@ -44,10 +44,17 @@ done
 
 # --- bitcoind ---------------------------------------------------------------
 
-# -acceptnonstdtxn=0 mirrors the relay policy of signet.
-spawn bitcoind "$HASHCOVER_BIN_DIR/bitcoind" -regtest -server -listen=0 -txindex=1 \
-  -fallbackfee=0.0001 -acceptnonstdtxn=0 \
-  -testactivationheight=p2mr@1 -testactivationheight=hashcover@1 \
+if [[ "$BTC_CHAIN" == signet ]]; then
+  # HashCover activates at the height that is built in for this challenge.
+  chain_args=(-signet "-signetchallenge=$SHRINCSNET_CHALLENGE" -signetblocktime=150
+    -testactivationheight=p2mr@1 "-addnode=$SHRINCSNET_PEER" -fallbackfee=0.00001)
+else
+  # -acceptnonstdtxn=0 mirrors the relay policy of signet.
+  chain_args=(-regtest -fallbackfee=0.0001 -acceptnonstdtxn=0
+    -testactivationheight=p2mr@1 -testactivationheight=hashcover@1)
+fi
+
+spawn bitcoind "$HASHCOVER_BIN_DIR/bitcoind" "${chain_args[@]}" -server -listen=0 -txindex=1 \
   -rpcport="$BTC_RPC_PORT" -rpcuser=bitcoin -rpcpassword=bitcoin \
   -datadir="$STACK_DIR/bitcoind"
 
@@ -63,8 +70,16 @@ if ! btc_cli listwallets | grep -q '"dev"'; then
   btc_cli loadwallet dev >/dev/null 2>&1 || btc_cli createwallet dev >/dev/null
 fi
 
+if [[ "$BTC_CHAIN" == signet ]]; then
+  echo "waiting for the node to sync..."
+
+  until [[ "$(btc_cli getblockchaininfo | jq .initialblockdownload)" == false ]]; do
+    sleep 5
+  done
+fi
+
 # Mature a coinbase so the node wallet can fund deposits.
-if (($(btc_cli getblockcount) < 110)); then
+if [[ "$BTC_CHAIN" == regtest ]] && (($(btc_cli getblockcount) < 110)); then
   btc_cli generatetoaddress 110 "$(btc_cli getnewaddress)" >/dev/null
 fi
 
@@ -81,7 +96,7 @@ for peer in $(seq 0 $((FED_SIZE - 1))); do
     FM_DATA_DIR="$STACK_DIR/fedimintd-$peer" \
     FM_PASSWORD_API=pass \
     FM_PASSWORD_UI=pass \
-    FM_BITCOIN_NETWORK=regtest \
+    FM_BITCOIN_NETWORK="$BTC_CHAIN" \
     FM_BITCOIND_URL="$BTC_RPC_URL" \
     FM_BITCOIND_USERNAME=bitcoin \
     FM_BITCOIND_PASSWORD=bitcoin \
@@ -120,7 +135,7 @@ if [[ ! -s "$INVITE_FILE" ]]; then
 
   declare -a infos
 
-  infos[0]="$(setup 0 set-local-params "Guardian 0" --federation-name "SHRINCS regtest" \
+  infos[0]="$(setup 0 set-local-params "Guardian 0" --federation-name "SHRINCS $BTC_CHAIN" \
     --federation-size "$FED_SIZE" | jq -r .)"
 
   for peer in $(seq 1 $((FED_SIZE - 1))); do
