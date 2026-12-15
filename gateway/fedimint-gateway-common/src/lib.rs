@@ -12,7 +12,7 @@ use clap::{Args, Subcommand};
 use envs::{
     FM_LDK_ALIAS_ENV, FM_LDK_ANNOUNCE_ADDRESSES_ENV, FM_LDK_DEFAULT_CHANNEL_FEES_ENV,
     FM_LDK_PROBE_MAX_ROUTES_ENV,
-    FM_LDK_PROBE_RECENT_DESTINATIONS_ENV, FM_LDK_PROBE_TARGETS_ENV, FM_LDK_ROUTE_HINT_PEERS_ENV,
+    FM_LDK_PROBE_RECENT_DESTINATIONS_ENV, FM_LDK_PROBE_TARGETS_ENV, FM_LDK_ROUTE_HINT_CHANNELS_ENV,
     FM_LDK_SCORER_BASE_PENALTY_AMOUNT_MULTIPLIER_MSAT_ENV, FM_LDK_SCORER_BASE_PENALTY_MSAT_ENV,
     FM_LDK_SCORER_HISTORICAL_LIQUIDITY_PENALTY_AMOUNT_MULTIPLIER_MSAT_ENV,
     FM_LDK_SCORER_HISTORICAL_LIQUIDITY_PENALTY_MULTIPLIER_MSAT_ENV,
@@ -852,17 +852,17 @@ pub enum LightningMode {
         #[arg(long = "ldk-alias", env = FM_LDK_ALIAS_ENV)]
         alias: String,
 
-        /// Peers whose two usable channels with the most inbound capacity
-        /// are added to every invoice as route hints. LDK omits route hints
-        /// once any channel is announced, which leaves senders with an
-        /// incomplete graph unable to reach us.
+        /// How many channels every invoice hints: the usable ones with the
+        /// most inbound capacity at the time, one per peer. 0 adds no
+        /// hints. LDK omits route hints once any channel is announced,
+        /// which leaves senders with an incomplete graph unable to reach us.
         #[arg(
-            long = "ldk-route-hint-peers",
-            env = FM_LDK_ROUTE_HINT_PEERS_ENV,
-            value_delimiter = ','
+            long = "ldk-route-hint-channels",
+            env = FM_LDK_ROUTE_HINT_CHANNELS_ENV,
+            default_value_t = 0
         )]
         #[serde(default)]
-        route_hint_peers: Vec<PublicKey>,
+        route_hint_channels: usize,
 
         /// Addresses to announce to the network, e.g. `203.0.113.1:9735`.
         /// Without them LDK announces its listening address, `0.0.0.0`,

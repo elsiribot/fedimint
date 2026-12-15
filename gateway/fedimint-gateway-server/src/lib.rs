@@ -2277,7 +2277,7 @@ impl Gateway {
             LightningMode::Ldk {
                 lightning_port,
                 alias,
-                route_hint_peers,
+                route_hint_channels,
                 announce_addresses,
                 probe_targets,
                 probe_recent_destinations,
@@ -2298,7 +2298,7 @@ impl Gateway {
                         self.network,
                         lightning_port,
                         alias.clone(),
-                        route_hint_peers.clone(),
+                        route_hint_channels,
                         announce_addresses.clone(),
                         ldk::ProbeConfig {
                             targets: probe_targets.clone(),

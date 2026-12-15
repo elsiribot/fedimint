@@ -90,7 +90,7 @@ fn a_non_utf8_data_dir_is_rejected_before_the_node_is_built() {
         Network::Regtest,
         0,
         String::new(),
-        Vec::new(),
+        0,
         Vec::new(),
         ProbeConfig::default(),
         &LdkScorerOptions::default(),

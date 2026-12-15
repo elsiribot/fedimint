@@ -6,7 +6,6 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bitcoin::hashes::{Hash, sha256};
-use bitcoin::secp256k1::PublicKey;
 use bitcoin::{FeeRate, Network, OutPoint};
 use fedimint_bip39::Mnemonic;
 use fedimint_core::envs::is_running_in_test_env;
@@ -263,7 +262,7 @@ impl GatewayLdkClient {
         network: Network,
         lightning_port: u16,
         alias: String,
-        route_hint_peers: Vec<PublicKey>,
+        route_hint_channels: usize,
         announce_addresses: Vec<String>,
         probe_config: ProbeConfig,
         scorer: &LdkScorerOptions,
@@ -342,7 +341,7 @@ impl GatewayLdkClient {
             announcement_addresses: (!announcement_addresses.is_empty())
                 .then_some(announcement_addresses),
             node_alias,
-            route_hint_peers,
+            route_hint_channels,
             scoring_parameters,
             default_forwarding_fees,
             ..Default::default()

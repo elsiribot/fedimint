@@ -41,11 +41,9 @@ use lightning_invoice::InvoiceBuilder;
 
 use bitcoin::hashes::sha256::Hash as Sha256;
 use bitcoin::hashes::Hash;
+use bitcoin::secp256k1::PublicKey;
 
 use std::sync::{Arc, RwLock};
-
-/// How many channels to route hint peers an invoice gets a hint for, best inbound first.
-const ROUTE_HINT_PEER_HINTS: usize = 2;
 
 #[cfg(not(feature = "uniffi"))]
 type Bolt11Invoice = LdkBolt11Invoice;
@@ -559,7 +557,7 @@ impl Bolt11Payment {
 					return Err(Error::InvoiceCreationFailed);
 				},
 			};
-			let invoice = self.add_route_hint_peer_hint(invoice, invoice_description)?;
+			let invoice = self.add_route_hints(invoice, invoice_description)?;
 			log_info!(self.logger, "Invoice created: {}", invoice);
 			invoice
 		};
@@ -597,39 +595,38 @@ impl Bolt11Payment {
 		Ok(invoice)
 	}
 
-	/// Re-issues `invoice` with extra route hints through the [`ROUTE_HINT_PEER_HINTS`] usable
-	/// channels to [`Config::route_hint_peers`] with the most inbound capacity, or returns it
-	/// unchanged if there is none.
+	/// Re-issues `invoice` with extra route hints through up to [`Config::route_hint_channels`]
+	/// usable channels, or returns it unchanged if there is none. See [`most_inbound_per_peer`]
+	/// for which channels those are.
 	///
 	/// More than one hint lets a payer split a payment across channels, so a receive can be larger
 	/// than any single channel's inbound capacity.
 	///
 	/// The payment hash and secret are kept, so the inbound payment `ChannelManager` registered
 	/// for `invoice` still matches.
-	fn add_route_hint_peer_hint(
+	fn add_route_hints(
 		&self, invoice: LdkBolt11Invoice, invoice_description: &LdkBolt11InvoiceDescription,
 	) -> Result<LdkBolt11Invoice, Error> {
-		if self.config.route_hint_peers.is_empty() {
+		if self.config.route_hint_channels == 0 {
 			return Ok(invoice);
 		}
 
 		let existing_hints = invoice.route_hints();
-		let mut candidates: Vec<(ChannelDetails, RouteHint)> = self
+		let hintable: Vec<(PublicKey, u64, (ChannelDetails, RouteHint))> = self
 			.channel_manager
 			.list_usable_channels()
 			.into_iter()
-			.filter(|c| self.config.route_hint_peers.contains(&c.counterparty.node_id))
 			.filter_map(|c| route_hint_for_channel(&c).map(|hint| (c, hint)))
 			.filter(|(_, hint)| {
 				!existing_hints.iter().any(|h| {
 					h.0.iter().any(|hop| hop.short_channel_id == hint.0[0].short_channel_id)
 				})
 			})
+			.map(|(c, hint)| (c.counterparty.node_id, c.inbound_capacity_msat, (c, hint)))
 			.collect();
-		candidates.sort_by_key(|(c, _)| std::cmp::Reverse(c.inbound_capacity_msat));
-		candidates.truncate(ROUTE_HINT_PEER_HINTS);
+		let candidates = most_inbound_per_peer(hintable, self.config.route_hint_channels);
 		if candidates.is_empty() {
-			log_info!(self.logger, "No usable channel to a route hint peer, leaving invoice as is");
+			log_info!(self.logger, "No usable channel to hint, leaving invoice as is");
 			return Ok(invoice);
 		}
 
@@ -910,6 +907,26 @@ impl Bolt11Payment {
 /// invoice route hints. Announced channels use their real SCID, which the counterparty forwards on
 /// regardless of SCID alias support. Returns `None` while the counterparty has not sent us its
 /// forwarding parameters yet.
+/// Picks what to hint out of `(peer, inbound capacity, item)`: each peer's entry with the most
+/// inbound capacity, and of those the `count` with the most.
+///
+/// One hint per peer is enough, because a peer may forward over any of its channels to us
+/// whichever one the hint names; a second hint is worth more through a different peer.
+fn most_inbound_per_peer<T>(mut channels: Vec<(PublicKey, u64, T)>, count: usize) -> Vec<T> {
+	channels.sort_by_key(|(_, inbound_msat, _)| std::cmp::Reverse(*inbound_msat));
+	let mut peers = Vec::new();
+	channels
+		.into_iter()
+		.filter(|(peer, _, _)| {
+			let first = !peers.contains(peer);
+			peers.push(*peer);
+			first
+		})
+		.take(count)
+		.map(|(_, _, item)| item)
+		.collect()
+}
+
 fn route_hint_for_channel(channel: &ChannelDetails) -> Option<RouteHint> {
 	let forwarding_info = channel.counterparty.forwarding_info.as_ref()?;
 	let short_channel_id = if channel.is_announced {
@@ -928,4 +945,25 @@ fn route_hint_for_channel(channel: &ChannelDetails) -> Option<RouteHint> {
 		htlc_minimum_msat: channel.inbound_htlc_minimum_msat,
 		htlc_maximum_msat: channel.inbound_htlc_maximum_msat,
 	}]))
+}
+
+#[cfg(test)]
+mod route_hint_tests {
+	use super::most_inbound_per_peer;
+	use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+
+	fn peer(n: u8) -> PublicKey {
+		PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[n; 32]).unwrap())
+	}
+
+	#[test]
+	fn hints_follow_inbound_capacity_one_per_peer() {
+		let (a, b, c) = (peer(1), peer(2), peer(3));
+		let channels =
+			vec![(a, 5_000, "a small"), (b, 8_000, "b"), (a, 9_000, "a big"), (c, 1_000, "c")];
+
+		assert_eq!(most_inbound_per_peer(channels.clone(), 2), vec!["a big", "b"]);
+		assert_eq!(most_inbound_per_peer(channels.clone(), 5), vec!["a big", "b", "c"]);
+		assert!(most_inbound_per_peer(channels, 0).is_empty());
+	}
 }

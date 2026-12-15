@@ -174,14 +174,14 @@ pub struct Config {
 	/// **Note:** If unset, default parameters will be used, and you will be able to override the
 	/// parameters on a per-payment basis in the corresponding method calls.
 	pub sending_parameters: Option<SendingParameters>,
-	/// Peers whose usable channel with the most inbound capacity is added to every BOLT 11
-	/// invoice as a route hint.
+	/// How many route hints every BOLT 11 invoice gets on top of LDK's own; 0 adds none.
 	///
 	/// LDK leaves route hints out entirely once any of our channels is announced, expecting the
 	/// sender to find a path through the public graph. Senders with an incomplete graph then
-	/// cannot reach us. Listing well-connected peers here makes every invoice carry a hint
-	/// through the best online channel to one of them, whether announced or not.
-	pub route_hint_peers: Vec<PublicKey>,
+	/// cannot reach us. With this set, every invoice hints the usable channels with the most
+	/// inbound capacity at the time, one per peer, whether announced or not -- so the hints
+	/// follow the channels as they open, close and fill up.
+	pub route_hint_channels: usize,
 	/// How the scorer weighs and forgets what it learned about channel liquidity.
 	///
 	/// Defaults to LDK's own defaults, which ldk-node used to hardcode.
@@ -276,7 +276,7 @@ impl Default for Config {
 			anchor_channels_config: Some(AnchorChannelsConfig::default()),
 			sending_parameters: None,
 			node_alias: None,
-			route_hint_peers: Vec::new(),
+			route_hint_channels: 0,
 			scoring_parameters: ScoringParameters::default(),
 			default_forwarding_fees: None,
 		}

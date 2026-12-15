@@ -20,7 +20,7 @@ pub const FM_LDK_ALIAS_ENV: &str = "FM_LDK_ALIAS";
 /// Comma-separated node public keys of peers the LDK Node adds route hints for
 /// to every invoice, through the two usable channels to them with the most
 /// inbound capacity.
-pub const FM_LDK_ROUTE_HINT_PEERS_ENV: &str = "FM_LDK_ROUTE_HINT_PEERS";
+pub const FM_LDK_ROUTE_HINT_CHANNELS_ENV: &str = "FM_LDK_ROUTE_HINT_CHANNELS";
 
 /// Comma-separated addresses (`<ip>:<port>` or `<host>:<port>`) the LDK Node
 /// announces to the network, so peers can reach it. Without them it announces
